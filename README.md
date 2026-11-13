@@ -224,5 +224,10 @@ headless sway, labwc, KWin and X11 sessions: `make integration`.
 ## Credits & license
 
 waysuspend is inspired by [xsuspender](https://github.com/kernc/xsuspender)
-by kernc, whose configuration format it keeps compatible. Released under the
-[WTFPL](LICENSE).
+by kernc, whose configuration format it keeps compatible.
+
+Copyright © Yusif Ezizov / [Azedev](https://azedev.com). Licensed under the
+[PolyForm Noncommercial License 1.0.0](LICENSE): free for personal,
+educational, research and other noncommercial use, with the copyright notice
+kept. Commercial use requires a separate license from the author:
+[azedev.com](https://azedev.com).
