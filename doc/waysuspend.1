@@ -1,0 +1,479 @@
+.\" Macros from groff an-ext.tmac file for portability
+.de TQ
+.  ns
+.  TP \\$1\" no doublequotes around argument!
+..
+.de UR
+.  ds m1 \\$1\"
+.  nh
+.  if \\n(mH \{\
+.    do ev URL-div
+.    do di URL-div
+.  \}
+..
+.de UE
+.  ie \\n(mH \{\
+.    br
+.    di
+.    ev
+.
+.    ie \\n(dn \{\
+.      do HTML-NS "<a href=""\\*(m1"">"
+.      do chop URL-div
+.      do URL-div
+\c
+.      do HTML-NS </a>
+.    \}
+.    el \
+.      do HTML-NS "<a href=""\\*(m1"">\\*(m1</a>"
+\&\\$*\"
+.  \}
+.  el \
+\\*(la\\*(m1\\*(ra\\$*\"
+.
+.  hy \\n(HY
+..
+.de EX
+.  do ds mF \\n[.fam]
+.  nr mE \\n(.f
+.  nf
+.  nh
+.  do fam C
+.  ft CW
+..
+.de EE
+.  do fam \\*(mF
+.  ft \\n(mE
+.  fi
+.  hy \\n(HY
+..
+.
+.
+.TH WAYSUSPEND 1 2026-11-13 "waysuspend 1.0.0"
+.SH NAME
+waysuspend \- auto-suspend inactive Wayland and X11 applications
+.SH SYNOPSIS
+.B waysuspend
+.RI [ options ]
+.SH DESCRIPTION
+Modern desktop GUI applications may use up significant system resources,
+such as CPU time, just while idly running and even when unused.
+Respecting expressive configuration, Waysuspend moderates such
+applications to suspend all activity shortly after their windows are unfocused.
+by sending them Unix signal
+.B SIGSTOP
+(or executing a custom script; see
+.B exec_suspend
+key in section
+.B CONFIGURATION
+below).
+When the application window regains focus, Waysuspend sends it signal
+.B SIGCONT\fR,
+and it resumes execution exactly where it had left off.
+.PP
+This may result in significant reduction in CPU use which
+prolongs battery run-time (5\-500%; subject to user's computing habits),
+reduces CPU fan noise, and
+prevents resource-hogging applications from plotting stuff
+behind your back at least when you are not actively using them.
+.PP
+The method also has its share of drawbacks. See section
+.B BUGS
+below.
+.SH SESSIONS
+Waysuspend learns about windows, their processes and focus from
+a window-system backend, chosen automatically (see \fB\-\-backend\fR):
+.TP
+.B sway
+sway, via the i3-ipc socket in \fB$SWAYSOCK\fR.
+Native Wayland and XWayland windows.
+.TP
+.B hyprland
+Hyprland, via its event socket (\fB$HYPRLAND_INSTANCE_SIGNATURE\fR).
+.TP
+.B niri
+niri, via the JSON event stream on \fB$NIRI_SOCKET\fR.
+.TP
+.B kwin
+KDE Plasma (KWin 5.27 and 6) on Wayland or X11.
+Waysuspend loads a small KWin script over D-Bus which reports
+windows and focus back to it.
+.TP
+.B wlr
+Any other Wayland compositor implementing
+.I wlr-foreign-toplevel-management
+(labwc, river, wayfire, hikari, Mir, COSMIC, ...).
+This protocol does not expose process IDs, so the process is guessed
+from the window's app_id (executable name, reverse-DNS segments,
+systemd/Flatpak scope names). Windows whose process can't be
+determined unambiguously are left alone;
+.B \-\-list-windows
+marks guessed PIDs with \fI?\fR.
+.TP
+.B x11
+X11 window managers implementing EWMH (via x11rb; no GTK needed).
+On Wayland compositors without a supported protocol (e.g. GNOME),
+this only sees XWayland windows.
+.PP
+The compositor itself (and Waysuspend's parent) is never stopped.
+.SH OPTIONS
+.TP
+.BR \-b ", " \-\-backend =\fINAME\fR
+Force a backend: \fIauto\fR (default), \fIsway\fR, \fIhyprland\fR,
+\fIniri\fR, \fIkwin\fR, \fIwlr\fR, or \fIx11\fR.
+.TP
+.BR \-c ", " \-\-config =\fIFILE\fR
+Read configuration from \fIFILE\fR instead of
+\fI~/.config/waysuspend.conf\fR.
+.TP
+.BR \-l ", " \-\-list\-windows
+Print open windows with their PID, current CPU and GPU usage (of the
+process and its descendants, sampled over 0.4 seconds), app_id, WM_CLASS,
+title and the matching rule, then exit. Use it to write matching rules.
+GPU usage is read from DRM fdinfo and shown as \fIn/a\fR when the
+driver doesn't provide it.
+.TP
+.B \-\-list\-backends
+Print the compiled-in backends and which ones are detected, then exit.
+.TP
+.BR \-n ", " \-\-dry\-run
+Log what would be done without sending signals or running scripts.
+.TP
+.B \-\-resume\-all
+Resume (SIGCONT) the processes a previous, abnormally terminated
+instance left stopped, then exit.
+.TP
+.BI \-\-startup\-timeout= SEC
+Keep retrying to connect to the compositor for this many seconds
+(default 15), for when Waysuspend starts before the session is ready.
+.TP
+.BR \-v ", " \-\-verbose
+Print debug messages.
+.TP
+.BR \-V ", " \-\-version
+Print version and exit.
+.TP
+.BR \-h ", " \-\-help
+Print short help and exit.
+.SH EXIT STATUS
+.TP
+.B 0
+Terminated by SIGTERM, SIGINT or SIGHUP; all processes resumed.
+.TP
+.B 1
+Configuration error, no usable backend, or another instance is running.
+.TP
+.B 3
+The connection to the compositor / X server was lost (e.g. at logout);
+all processes resumed.
+.SH ENVIRONMENT
+.TP
+.B G_MESSAGES_DEBUG
+Set
+.B G_MESSAGES_DEBUG\fR=\fIwaysuspend\fR
+to have the program report debug messages of its activity
+to standard error.
+.TP
+.B WAYSUSPEND_POWER
+Set to \fIbattery\fR or \fIac\fR to pin the power state instead of
+monitoring it (UPower's \fIOnBattery\fR property over D-Bus, or
+\fI/sys/class/power_supply\fR polled every 10 seconds).
+.TP
+.B WAYSUSPEND_STATE_DIR
+Directory for runtime state. Defaults to \fI$XDG_RUNTIME_DIR/waysuspend\fR.
+.TP
+.BR WAYLAND_DISPLAY ", " SWAYSOCK ", " HYPRLAND_INSTANCE_SIGNATURE ", " NIRI_SOCKET ", " XDG_CURRENT_DESKTOP ", " DISPLAY
+Used to detect the session and backend. When run as a systemd user
+service, make sure your compositor exports them to the systemd user
+manager (e.g. \fIdbus-update-activation-environment --systemd --all\fR).
+.TP
+.B XDG_CONFIG_HOME
+If set, the directory where
+.I waysuspend.conf
+configuration file can be found.
+If missing, this location defaults to \fI~/.config\fR.
+.SH FILES
+.TP
+.I ~/.config/waysuspend.conf
+Configuration file read by the program.
+.TP
+.I $XDG_CONFIG_HOME/waysuspend.conf
+Alternative configuration file when the variable is set.
+.TP
+.I share/doc/waysuspend/examples/waysuspend.conf
+Example configuration file shipped with the program.
+.TP
+.I $XDG_RUNTIME_DIR/waysuspend/stopped
+Processes currently stopped by Waysuspend. It is written before a
+process is stopped, so that, should Waysuspend be killed, the next
+instance (or \fBwaysuspend \-\-resume\-all\fR) resumes them.
+Each entry is verified by process start time, so recycled PIDs are never
+signalled.
+.TP
+.I lib/systemd/user/waysuspend.service
+A systemd user service. Enable with
+\fIsystemctl --user enable --now waysuspend.service\fR.
+.TP
+.I etc/xdg/autostart/waysuspend.desktop
+A desktop session auto-start launcher.
+Disabled by default.
+To enable, copy it into
+.I ~/.config/autostart
+directory (or
+.I $XDG_CONFIG_HOME/autostart
+where applicable) and edit it, setting \fIHidden=false\fR.
+Alternatively, you may be able to enable it via the
+session application auto-start manager.
+.SH CONFIGURATION
+Configuration key\-value file is in INI format. Notice:
+.RS 2
+.IP \[bu] 2
+file must be encoded in UTF-8,
+.IP \[bu] 2
+comments follow '#' character,
+.IP \[bu] 2
+section and key names are case-sensitive.
+.RE
+.PP
+The file should contain a
+.B [Default]
+section which all other sections inherit and override on per-key basis.
+.PP
+Each non-\fB[Default]\fR section constitutes a rule that
+Waysuspend will try to match and follow.
+Sections can define the following keys (listed with built-in
+default values, if any):
+.TP
+.B match_app_id_contains
+Apply the rule to windows whose Wayland
+.I app_id
+or X11
+.I WM_CLASS
+(either part) contains this value, compared case-insensitively.
+This is the portable way to match an application across Wayland,
+XWayland, X11 and Flatpak (e.g. \fIfirefox\fR matches
+\fIfirefox\fR, \fIorg.mozilla.firefox\fR and \fINavigator/Firefox\fR).
+.TP
+.B match_wm_name_contains
+.TQ
+.B match_wm_class_contains
+.TQ
+.B match_wm_class_group_contains
+These keys order waysuspend to apply the rule only to windows
+that contain the verbatim value string in their
+.I WM_NAME
+and
+.I WM_CLASS
+window manager hints (case-sensitive).
+On Wayland, the window title stands for
+.I WM_NAME
+and the app_id for both parts of
+.IR WM_CLASS .
+When multiple matching keys are specified, their
+logical conjunction (intersection) applies.
+To find applicable values, on any session run:
+.IP
+.in +4
+.nf
+waysuspend \-\-list\-windows
+.fi
+.in
+.IP
+or, on X11, run
+.I xprop -notype WM_NAME WM_CLASS
+and click on the window of interest. Class group is the
+second string in the
+.I WM_CLASS
+atom.
+.TP
+.BR suspend_delay \ =\ 10
+Integer seconds to wait after the window loses focus
+before suspending it.
+Setting a reasonable value avoids suspending processes too early during
+rapid task switching.
+If you set this value too low, upon process termination,
+the process may stall in its termination routine if it hasn't
+been able to finish in time.
+Since we're unable to detect this, best give your processes ample time.
+.TP
+.BR resume_every \ =\ 50
+Resume the suspended process every this many integer seconds
+to have it do (some of) its backlog of work.
+.TP
+.BR resume_for \ =\ 5
+Resume suspended process only for this long before suspending it again.
+.TP
+.BR only_on_battery \ =\ true
+Apply the rule only when on battery power. You may wish to set this to
+\fIfalse\fR for hopelessly annoying processes such as virtual machines
+running Windos.
+.TP
+.BR auto_suspend_on_battery \ =\ true
+If true, automatically apply this rule when switching to batter power,
+even if the matching window didn't just lose focus (but lost it
+some time before).
+.TP
+.BR suspend_subtree_pattern
+Extended regular expression.
+If provided, when Waysuspend suspends a process, it will also suspend
+all its descendant processes (children, grandchildren etc.) whose
+command-line string matches the pattern.
+Set to \fI.\fR to match and kill all descendants.
+This setting only applies when
+.B send_signals
+is also true.
+.TP
+.BR exec_suspend
+.TQ
+.BR exec_resume
+Before suspending / resuming the process,
+execute the string as a command-line shell script.
+If the script execution is successful (exit status 0), proceed
+with process suspension, otherwise abort it.
+(Process resumption is never aborted.)
+.IP
+The executed script gets passed via the environment the following
+variables:
+.I PID
+(process id),
+.I WINDOW_ID
+(also as
+.IR XID ;
+the X11 window id or the compositor's window id),
+.I WM_NAME
+(window title),
+.I APP_ID
+(Wayland app_id or X11 WM_CLASS class), and
+.I WAYSUSPEND_BACKEND\fR,
+in addition to Waysuspend's own environment.
+Scripts running longer than 20 seconds are killed.
+.IP
+You can use these keys to control suspension of your processes
+or disjoint components thereof
+in a custom way. In this case, you may also find
+.B send_signals
+key to be of use.
+.TP
+.BR send_signals \ =\ true
+If true, Waysuspend kills the matching process with
+SIGSTOP / SIGCONT Unix signals.
+If false, Waysuspend sends no signals of its own, deferring to custom
+.B exec_suspend
+and
+.B exec_resume
+scripts to do the work.
+.TP
+.BR downclock_on_battery \ =\ 0
+Set to greater than zero to decrease the CPU time allotted to the matching
+process when running on battery power.
+For every one time slice running, the process sleeps for this many slices.
+Thus, a value
+.I 1
+decreases the CPU consumption of the process by 50%,
+a value of
+.I 2
+by 66%, a value of
+.I N
+by \fIN/(N+1)\fR%, and so on. A value of
+.I 0
+disables downclocking.
+.IP
+This is a separate, stand-alone mechanism that limits CPU consumption of,
+also and in particular, focused windows.
+.SH BUGS
+The following limitations and quirks are known:
+.IP \[bu] 2
+Don't configure Waysuspend for software you want to keep continuously alive
+in the background, such as music players and daemons.
+If you suspend IM clients, wake them up frequently (configuration key
+.B resume_every\fR)
+so they can process their queued network events.
+If you like to stream music from YouTube or similar, you might
+want to exempt your browser from suspension,
+or consider using a lighter-weight native client, such as Musictube.
+.IP \[bu] 2
+Windows that minimize to system tray, such as torrent and IM clients,
+need to be resumed frequently to respond to tray icon click events
+in a seamless manner.
+.IP \[bu] 2
+Pasting from clipboard is prevented while the selection source process
+is suspended.
+Mitigate by using a clipboard manager that takes ownership of
+the selection.
+.IP \[bu] 2
+Suspended windows might not redraw until regaining focus.
+If something covers them, expect visual artifacts.
+.IP \[bu] 2
+Mouse-wheel scrolling might not work in suspended windows.
+They require keyboard input focus to resume.
+.IP \[bu] 2
+Processes that take a long time to shut down after their window already
+disappears may be stopped in the middle of their termination routines.
+Avoid with a reasonably generous
+.B suspend_delay\fR.
+.IP \[bu] 2
+Waysuspend won't work in remote X sessions.
+.IP \[bu] 2
+GNOME (Mutter) on Wayland provides no protocol for observing the focused
+window and its process, so only XWayland windows are managed there.
+.IP \[bu] 2
+With the generic \fBwlr\fR backend, an application running several
+independent processes under the same app_id can't be told apart
+and is not suspended.
+.PP
+Please raise any further bugs and ideas on the project's
+.UR https://github.com/really-y/waysuspend/issues
+GitHub issue tracker
+.UE .
+.SH EXAMPLE
+Example configuration section for VirtualBox:
+.PP
+.in +4
+.EX
+# This is a comment.
+
+[Default]
+suspend_delay = 10
+resume_every = 50
+resume_for = 5
+only_on_battery = true
+auto_suspend_on_battery = true
+send_signals = true
+
+# Rule name is an alphanumeric string.
+# Rule VirtualBox inherits from Default rule
+
+[VirtualBox]
+match_wm_class_contains = VirtualBox
+
+# VirtualBox suspension is managed by VBoxManage utility.
+send_signals = false
+
+# We get the VM UUID via its process command line.
+# NOTE: Unlike in this example, the whole script should be
+# on a single line.
+exec_suspend = VBoxManage controlvm "$(ps -o args= -q $PID | \\
+               sed -E 's/.*--startvm ([a-f0-9-]+).*/\\1/')" pause
+exec_resume  = VBoxManage controlvm "$(ps -o args= -q $PID | \\
+               sed -E 's/.*--startvm ([a-f0-9-]+).*/\\1/')" resume
+.EE
+.in
+.PP
+Find further examples in example configuration file
+accompanying this distribution
+(see section
+.B FILES
+above).
+.PP
+To debug your configuration rules, run:
+.PP
+.in +4
+.nf
+G_MESSAGES_DEBUG=waysuspend waysuspend
+.fi
+.in
+.SH SEE ALSO
+.BR kill (1),
+.BR xprop (1),
+.BR regex (7),
+.BR signal (7)

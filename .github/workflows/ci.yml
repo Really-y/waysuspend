@@ -1,0 +1,50 @@
+name: CI
+on:
+  push: { branches: [main] }
+  pull_request: { branches: [main] }
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: { components: "rustfmt, clippy" }
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: sudo apt-get update && sudo apt-get install -y groff
+      - run: |
+          ! groff -wall -mandoc -Thtml doc/waysuspend.1 |& grep ' warning: '
+
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        toolchain: [stable, "1.89"]
+        features: ["", "--no-default-features --features wlr,dbus", "--no-default-features"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: "${{ matrix.toolchain }}" }
+      - run: cargo build --release --locked ${{ matrix.features }}
+      - run: cargo test --locked ${{ matrix.features }}
+      - run: make install DESTDIR=$PWD/pkg PREFIX=/usr
+
+  integration:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update
+      - run: sudo apt-get install -y sway labwc xwayland xvfb openbox xterm xdotool
+                                     kwin-wayland dbus
+      - run: cargo build --release --locked --bins --examples
+      - name: End-to-end (sway, labwc, KWin, X11, XWayland, Hyprland/niri mocks, UPower)
+        env:
+          XDG_RUNTIME_DIR: /tmp/xdg-runtime
+        run: |
+          mkdir -m 700 -p $XDG_RUNTIME_DIR
+          python3 tests/integration.py --build target/release -v

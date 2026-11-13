@@ -1,0 +1,222 @@
+{
+  "idle": {
+    "upstream-1.1 @ X11": {
+      "wakeups_per_min": 60.0,
+      "cpu_ms_per_min": 5.13,
+      "rss_kb": 67120
+    },
+    "c-2.0 @ X11": {
+      "wakeups_per_min": 0.0,
+      "cpu_ms_per_min": 0.0,
+      "rss_kb": 67588
+    },
+    "rust-3.0 @ X11": {
+      "wakeups_per_min": 0.0,
+      "cpu_ms_per_min": 0.0,
+      "rss_kb": 4036
+    },
+    "upstream-1.1 @ sway": {
+      "crashed": true,
+      "exit": -11
+    },
+    "c-2.0 @ sway": {
+      "wakeups_per_min": 0.0,
+      "cpu_ms_per_min": 0.0,
+      "rss_kb": 10984
+    },
+    "rust-3.0 @ sway": {
+      "wakeups_per_min": 0.0,
+      "cpu_ms_per_min": 0.0,
+      "rss_kb": 4072
+    },
+    "c-2.0 @ sway+wlr": {
+      "wakeups_per_min": 0.0,
+      "cpu_ms_per_min": 0.0,
+      "rss_kb": 10996
+    },
+    "rust-3.0 @ sway+wlr": {
+      "wakeups_per_min": 0.0,
+      "cpu_ms_per_min": 0.0,
+      "rss_kb": 4228
+    },
+    "c-2.0 @ labwc": {
+      "wakeups_per_min": 0.0,
+      "cpu_ms_per_min": 0.0,
+      "rss_kb": 10996
+    },
+    "rust-3.0 @ labwc": {
+      "wakeups_per_min": 0.0,
+      "cpu_ms_per_min": 0.0,
+      "rss_kb": 3840
+    },
+    "c-2.0 @ KWin": {
+      "wakeups_per_min": 0.0,
+      "cpu_ms_per_min": 0.0,
+      "rss_kb": 11816
+    },
+    "rust-3.0 @ KWin": {
+      "wakeups_per_min": 0.0,
+      "cpu_ms_per_min": 0.0,
+      "rss_kb": 5032
+    }
+  },
+  "idle-polling": {
+    "upstream-1.1 @ X11": {
+      "wakeups_per_min": 60.0,
+      "cpu_ms_per_min": 5.71,
+      "rss_kb": 66888
+    },
+    "c-2.0 @ sway": {
+      "wakeups_per_min": 6.0,
+      "cpu_ms_per_min": 0.5,
+      "rss_kb": 11788
+    },
+    "rust-3.0 @ sway": {
+      "wakeups_per_min": 6.0,
+      "cpu_ms_per_min": 0.39,
+      "rss_kb": 4280
+    }
+  },
+  "latency": {
+    "upstream-1.1 @ X11": {
+      "suspend_delay_s": 1,
+      "stop_median_ms": 1249,
+      "stop_p95_ms": 1256,
+      "stop_spread_ms": 352,
+      "resume_median_ms": 29.9,
+      "resume_p95_ms": 56.2
+    },
+    "c-2.0 @ X11": {
+      "suspend_delay_s": 1,
+      "stop_median_ms": 1249,
+      "stop_p95_ms": 1601,
+      "stop_spread_ms": 367,
+      "resume_median_ms": 26.5,
+      "resume_p95_ms": 44.4
+    },
+    "rust-3.0 @ X11": {
+      "suspend_delay_s": 1,
+      "stop_median_ms": 1024,
+      "stop_p95_ms": 1036,
+      "stop_spread_ms": 15,
+      "resume_median_ms": 23.9,
+      "resume_p95_ms": 31.0
+    },
+    "c-2.0 @ sway": {
+      "suspend_delay_s": 1,
+      "stop_median_ms": 1292,
+      "stop_p95_ms": 1298,
+      "stop_spread_ms": 362,
+      "resume_median_ms": 4.2,
+      "resume_p95_ms": 5.4
+    },
+    "rust-3.0 @ sway": {
+      "suspend_delay_s": 1,
+      "stop_median_ms": 1004,
+      "stop_p95_ms": 1009,
+      "stop_spread_ms": 6,
+      "resume_median_ms": 4.4,
+      "resume_p95_ms": 5.8
+    }
+  },
+  "throughput": {
+    "upstream-1.1 @ X11": {
+      "events": 200,
+      "cpu_us_per_event": 112.5
+    },
+    "c-2.0 @ X11": {
+      "events": 200,
+      "cpu_us_per_event": 106.2
+    },
+    "rust-3.0 @ X11": {
+      "events": 200,
+      "cpu_us_per_event": 16.4
+    },
+    "c-2.0 @ sway": {
+      "events": 2000,
+      "cpu_us_per_event": 27.0
+    },
+    "rust-3.0 @ sway": {
+      "events": 2000,
+      "cpu_us_per_event": 2.9
+    }
+  },
+  "savings": {
+    "no daemon @ sway": {
+      "victim_cpu_s": 9.77,
+      "seconds": 10,
+      "daemon_crashed": false
+    },
+    "upstream-1.1 @ sway": {
+      "victim_cpu_s": 9.95,
+      "seconds": 10,
+      "daemon_crashed": true
+    },
+    "c-2.0 @ sway": {
+      "victim_cpu_s": 1.41,
+      "seconds": 10,
+      "daemon_crashed": false
+    },
+    "rust-3.0 @ sway": {
+      "victim_cpu_s": 0.99,
+      "seconds": 10,
+      "daemon_crashed": false
+    },
+    "no daemon @ labwc": {
+      "victim_cpu_s": 9.68,
+      "seconds": 10,
+      "daemon_crashed": false
+    },
+    "c-2.0 @ labwc": {
+      "victim_cpu_s": 0.77,
+      "seconds": 10,
+      "daemon_crashed": false
+    },
+    "rust-3.0 @ labwc": {
+      "victim_cpu_s": 0.98,
+      "seconds": 10,
+      "daemon_crashed": false
+    },
+    "no daemon @ KWin": {
+      "victim_cpu_s": 9.79,
+      "seconds": 10,
+      "daemon_crashed": false
+    },
+    "c-2.0 @ KWin": {
+      "victim_cpu_s": 1.61,
+      "seconds": 10,
+      "daemon_crashed": false
+    },
+    "rust-3.0 @ KWin": {
+      "victim_cpu_s": 0.98,
+      "seconds": 10,
+      "daemon_crashed": false
+    }
+  },
+  "subtree_signal_ms": [
+    {
+      "children": 0,
+      "processes": 1,
+      "upstream_ms": 3.819,
+      "new_ms": 0.321
+    },
+    {
+      "children": 5,
+      "processes": 11,
+      "upstream_ms": 45.688,
+      "new_ms": 0.903
+    },
+    {
+      "children": 20,
+      "processes": 41,
+      "upstream_ms": 200.706,
+      "new_ms": 2.27
+    },
+    {
+      "children": 50,
+      "processes": 101,
+      "upstream_ms": 601.932,
+      "new_ms": 5.059
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Waysuspend
+Comment=Automatically suspend inactive windows (Wayland and X11)
+TryExec=waysuspend
+Exec=waysuspend
+Icon=preferences-system-windows
+NoDisplay=false
+Hidden=true

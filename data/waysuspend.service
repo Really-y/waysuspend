@@ -1,0 +1,21 @@
+[Unit]
+Description=Suspend inactive (unfocused) applications to save battery
+Documentation=man:waysuspend(1)
+PartOf=graphical-session.target
+After=graphical-session.target
+Requisite=graphical-session.target
+
+[Service]
+Type=exec
+ExecStart=@BINDIR@/waysuspend
+# Belt and braces: never leave applications frozen, however we exited
+ExecStopPost=@BINDIR@/waysuspend --resume-all
+Restart=on-failure
+RestartSec=2
+# Compositor gone (exit 3) at logout: don't restart
+RestartPreventExitStatus=3
+KillMode=process
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=graphical-session.target
