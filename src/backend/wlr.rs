@@ -143,8 +143,10 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for St {
             handle::Event::AppId { app_id } => top.app_id = Some(app_id),
             handle::Event::State { state } => {
                 top.activated = state
-                    .chunks_exact(4)
-                    .map(|c| u32::from_ne_bytes(c.try_into().unwrap()))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| u32::from_ne_bytes(*c))
                     .any(|s| s == handle::State::Activated as u32);
             }
             handle::Event::Parent { parent } => top.parent = parent.map(|p| p.id()),
