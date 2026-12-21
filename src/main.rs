@@ -173,9 +173,7 @@ fn print_windows(d: &core::Daemon, backend: &str) {
             "-".into()
         };
         let gpu = u.gpu.map_or("n/a".to_owned(), |g| format!("{g:.1}"));
-        let rule = d
-            .rule_of(w)
-            .map_or("-".to_owned(), |r| d.rules.0[r].name.clone());
+        let rule = d.rule_of(w).map_or("-".to_owned(), |r| r.name.clone());
         let pid = if w.pid != 0 {
             format!("{}{}", w.pid, if w.pid_guessed { "?" } else { "" })
         } else {
@@ -237,7 +235,7 @@ fn main() {
     }
     proc::DRY_RUN.store(opts.dry_run, std::sync::atomic::Ordering::Relaxed);
     if opts.resume_all {
-        println!("Resumed {} process(es).", state::recover());
+        println!("Resumed {} process(es).", state::resume_all());
         return;
     }
     std::process::exit(run(opts));
@@ -293,6 +291,7 @@ fn run(opts: Opts) -> i32 {
             eprintln!("Another waysuspend instance is already running for this session.");
             return 1;
         }
+        proc::protect_ancestors();
         // Resume anything a crashed previous instance left stopped
         state::recover();
         // Never leave processes frozen, however we go down
@@ -347,6 +346,10 @@ fn run(opts: Opts) -> i32 {
         return 0;
     }
 
+    // SIGHUP reloads the configuration, unless it means that the terminal we
+    // were started from is gone
+    let is_tty = || unsafe { libc::isatty(libc::STDERR_FILENO) == 1 };
+    let had_tty = is_tty();
     // Graceful exit (resuming everything) on these signals
     if let Ok(mut signals) =
         signal_hook::iterator::Signals::new([libc::SIGINT, libc::SIGTERM, libc::SIGHUP])
@@ -361,7 +364,7 @@ fn run(opts: Opts) -> i32 {
             });
     }
     power::start(&tx);
-    drop(tx);
+    d.set_waker(tx);
 
     let code = loop {
         let timeout = d
@@ -371,6 +374,7 @@ fn run(opts: Opts) -> i32 {
         match rx.recv_timeout(timeout) {
             Ok(ev) => match d.handle(ev) {
                 core::Flow::Continue => {}
+                core::Flow::Reload if had_tty && !is_tty() => break 0,
                 core::Flow::Reload => match load_config(&path) {
                     Some(rules) => d.reload(rules),
                     None => log::warn!("Keeping the current configuration."),

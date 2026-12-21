@@ -58,7 +58,7 @@ fn window_of(client: &Value) -> Option<Window> {
 struct Sync {
     dir: PathBuf,
     known: HashSet<WindowId>,
-    /// Hyprland sends both windowtitle and windowtitlev2 (>= 0.38); once v2
+    /// Hyprland sends both windowtitle and windowtitlev2; once v2
     /// has been seen, the legacy event needn't trigger a full re-query.
     title_v2: bool,
 }

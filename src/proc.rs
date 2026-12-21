@@ -68,6 +68,16 @@ pub fn protect(pid: i32) {
     }
 }
 
+/// Protect whatever we were started from. A stopped terminal would block our
+/// log output, and with it the event loop that is supposed to resume it.
+pub fn protect_ancestors() {
+    let mut pid = unsafe { libc::getppid() };
+    while pid > 1 {
+        protect(pid);
+        pid = ppid(pid);
+    }
+}
+
 /// Processes we must never stop: init, ourselves, our parent, the compositor.
 pub fn is_protected(pid: i32) -> bool {
     pid <= 1
@@ -116,13 +126,31 @@ impl Proc {
         }
     }
 
-    /// Is this still the same process we started tracking?
+    /// Without a pidfd (verified by start time instead), to handle hundreds
+    /// of processes without exhausting file descriptors.
+    fn light(pid: i32) -> Proc {
+        Proc {
+            pid,
+            starttime: starttime(pid),
+            pidfd: None,
+        }
+    }
+
+    /// Is this still the same process we started tracking, and running?
     pub fn alive(&self) -> bool {
         if self.pid <= 0 {
             return false;
         }
         match &self.pidfd {
-            Some(fd) => pidfd_send_signal(fd, 0) == 0,
+            // Readable once the process has exited, even if not yet reaped
+            Some(fd) => {
+                let mut p = libc::pollfd {
+                    fd: fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                unsafe { libc::poll(&mut p, 1, 0) == 0 }
+            }
             None => self.starttime != 0 && starttime(self.pid) == self.starttime,
         }
     }
@@ -141,11 +169,6 @@ impl Clone for Proc {
             pidfd: self.pidfd.as_ref().and_then(|fd| fd.try_clone().ok()),
         }
     }
-}
-
-/// Signal a bare PID, verified by its current start time.
-pub fn signal_pid(pid: i32, sig: i32) -> bool {
-    pid > 0 && do_signal(pid, None, starttime(pid), sig)
 }
 
 fn do_signal(pid: i32, pidfd: Option<&OwnedFd>, start: u64, sig: i32) -> bool {
@@ -202,6 +225,16 @@ fn numeric_dirs(path: &str) -> impl Iterator<Item = i32> {
 /// Matching descendants of `root` (pgrep -fP semantics: descend only
 /// through matching children), found with a single scan of /proc.
 pub fn subtree(root: i32, pattern: &Regex) -> Vec<i32> {
+    let matches = |pid| cmdline(pid).is_some_and(|c| pattern.is_match(&c));
+    subtree_except(root, matches, |_| false)
+}
+
+/// Descendants of `root` that match, not descending into skipped ones.
+pub fn subtree_except(
+    root: i32,
+    matches: impl Fn(i32) -> bool,
+    skip: impl Fn(i32) -> bool,
+) -> Vec<i32> {
     let mut children: HashMap<i32, Vec<i32>> = HashMap::new();
     for pid in numeric_dirs("/proc") {
         let parent = ppid(pid);
@@ -213,7 +246,7 @@ pub fn subtree(root: i32, pattern: &Regex) -> Vec<i32> {
     let mut queue = VecDeque::from([root]);
     while let Some(parent) = queue.pop_front() {
         for &child in children.get(&parent).into_iter().flatten() {
-            if cmdline(child).is_some_and(|c| pattern.is_match(&c)) {
+            if !skip(child) && matches(child) {
                 result.push(child);
                 queue.push_back(child);
             }
@@ -222,17 +255,26 @@ pub fn subtree(root: i32, pattern: &Regex) -> Vec<i32> {
     result
 }
 
-pub fn signal_subtree(root: i32, sig: i32, pattern: Option<&Regex>) -> usize {
-    let Some(pattern) = pattern else { return 0 };
-    let pids = subtree(root, pattern);
-    let n = pids.iter().filter(|&&p| signal_pid(p, sig)).count();
-    if !pids.is_empty() {
+/// SIGSTOP the matching descendants of `root`, except skipped or protected
+/// ones and what they started. Returns exactly the processes that were stopped
+/// by this call: ones already stopped (e.g. a shell job, with Ctrl-Z) aren't
+/// ours to resume.
+pub fn stop_subtree(root: i32, pattern: &Regex, skip: impl Fn(i32) -> bool) -> Vec<Proc> {
+    let matches = |pid| cmdline(pid).is_some_and(|c| pattern.is_match(&c));
+    let pids = subtree_except(root, matches, |pid| skip(pid) || is_protected(pid));
+    let stopped: Vec<Proc> = pids
+        .into_iter()
+        .filter(|&pid| state(pid) != Some('T'))
+        .map(Proc::light)
+        .filter(|p| p.signal(libc::SIGSTOP))
+        .collect();
+    if !stopped.is_empty() {
         log::debug!(
-            "      kill -{} subtree of {root}: {n} process(es)",
-            signame(sig)
+            "      kill -STOP subtree of {root}: {} process(es)",
+            stopped.len()
         );
     }
-    n
+    stopped
 }
 
 // ---- app_id -> PID heuristic, for protocols that don't expose PIDs ----
@@ -403,7 +445,7 @@ pub(crate) mod tests {
         assert_eq!(starttime(0), 0);
         assert_eq!(ppid(me), unsafe { libc::getppid() });
         assert!(is_protected(me) && is_protected(1) && is_protected(0));
-        assert!(!signal_pid(me, libc::SIGSTOP));
+        assert!(!Proc::new(me).signal(libc::SIGSTOP));
     }
 
     #[test]
@@ -416,6 +458,9 @@ pub(crate) mod tests {
         assert!(p.signal(libc::SIGSTOP));
         assert_eq!(wait_state(pid, 'T', 2000), Some('T'));
         assert!(p.signal(libc::SIGCONT));
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        assert_eq!(wait_state(pid, 'Z', 2000), Some('Z'));
+        assert!(!p.alive()); // Exited, though its PID is still taken
         reap(child);
         assert!(!p.alive());
         assert!(!p.signal(libc::SIGCONT));
@@ -438,11 +483,18 @@ pub(crate) mod tests {
         assert_eq!(everything.len(), 3);
         // Only descend through matching processes
         assert_eq!(subtree(pid, &Regex::new("^sleep").unwrap()).len(), 1);
-        assert_eq!(signal_subtree(pid, libc::SIGSTOP, Some(&all)), 3);
+        // Already stopped processes aren't reported as stopped by us
+        let first = everything[0];
+        assert!(Proc::light(first).signal(libc::SIGSTOP));
+        assert_eq!(wait_state(first, 'T', 2000), Some('T'));
+        let stopped = stop_subtree(pid, &all, |_| false);
+        assert_eq!(stopped.len(), 2);
+        assert!(stopped.iter().all(|p| p.pid != first));
         for &p in &everything {
             assert_eq!(wait_state(p, 'T', 2000), Some('T'));
         }
-        assert_eq!(signal_subtree(pid, libc::SIGCONT, Some(&all)), 3);
+        assert!(Proc::light(first).signal(libc::SIGCONT));
+        assert!(stopped.iter().all(|p| p.signal(libc::SIGCONT)));
         for &p in &everything {
             assert_eq!(wait_state(p, 'S', 2000), Some('S'));
         }

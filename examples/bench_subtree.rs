@@ -54,8 +54,9 @@ fn main() {
     let t = Instant::now();
     for _ in 0..iters {
         p.signal(libc::SIGSTOP);
-        proc::signal_subtree(pid, libc::SIGSTOP, Some(&re));
-        proc::signal_subtree(pid, libc::SIGCONT, Some(&re));
+        for child in proc::stop_subtree(pid, &re, |_| false) {
+            child.signal(libc::SIGCONT);
+        }
         p.signal(libc::SIGCONT);
     }
     let new = t.elapsed().as_secs_f64() * 1000.0 / (iters * 2) as f64;

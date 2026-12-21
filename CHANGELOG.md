@@ -2,22 +2,38 @@
 
 ## Unreleased
 
-* **Fix:** a process is never stopped while it owns the focused window.
-  Previously, moving focus between two windows of the same process where
-  only one matches a rule (e.g. `match_wm_name_contains`) froze the app
-  you had just switched to; focusing any window of a stopped process now
-  resumes it.
-* **Fix:** switching to AC power now also resumes `only_on_battery`
-  processes whose window is gone (e.g. minimized to the system tray).
-* **Fix:** entries of exited processes are dropped when their window
-  closes, so a recycled PID is no longer mistaken for an already suspended
-  process, and script-only entries of closed windows no longer linger.
-* `SIGHUP` reloads the configuration instead of exiting (an invalid file
-  is rejected and the current rules kept); the systemd unit gains
-  `ExecReload`, so `systemctl --user reload waysuspend` works.
-* New `--check-config` option validates the configuration file.
-* Hyprland: the legacy `windowtitle` event no longer triggers a full
-  `j/clients` query once `windowtitlev2` events are seen.
+Fixes:
+
+* An application is no longer suspended while one of its windows is focused.
+  Moving between two windows of a process of which only one matches a rule
+  (e.g. `match_wm_name_contains`) used to freeze it. (Downclocking still
+  applies to the focused window, as documented.)
+* Closing the focused window of an application that has other windows, then
+  focusing something else, now suspends it.
+* `suspend_subtree_pattern`: an application launched from a suspended
+  terminal keeps running while focused; jobs stopped with Ctrl-Z are no
+  longer resumed along with the terminal; processes whose parent exited
+  while they were stopped are no longer left frozen.
+* `exec_suspend` / `exec_resume` run in the background. A slow script used to
+  delay resuming every other application, for up to 20 seconds.
+  `exec_resume` now always follows a successful `exec_suspend`.
+* Switching to AC power also resumes `only_on_battery` processes whose window
+  is gone (e.g. minimized to the system tray).
+* A recycled PID is no longer mistaken for an already suspended process.
+* `--resume-all` no longer deletes the crash-recovery record of a running
+  instance; a failed write of that record is retried.
+* The terminal waysuspend was started from is never stopped: its blocked
+  output could stall waysuspend itself.
+* X11: windows of remote clients (`ssh -X`) are left alone. Their PID was
+  taken for that of an unrelated local process.
+* KWin: window events are handled strictly in order.
+* Hyprland: title changes no longer query the full window list.
+
+New:
+
+* `SIGHUP` (`systemctl --user reload waysuspend`) reloads the configuration;
+  a file with errors is rejected and the current rules are kept.
+* `--check-config` validates the configuration file.
 
 ## 1.0.0 — first release
 

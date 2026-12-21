@@ -115,7 +115,8 @@ X11 window managers implementing EWMH (via x11rb; no GTK needed).
 On Wayland compositors without a supported protocol (e.g. GNOME),
 this only sees XWayland windows.
 .PP
-The compositor itself (and Waysuspend's parent) is never stopped.
+The compositor itself, and the processes Waysuspend was started from
+(e.g. the terminal), are never stopped.
 .SH OPTIONS
 .TP
 .BR \-b ", " \-\-backend =\fINAME\fR
@@ -146,6 +147,7 @@ Log what would be done without sending signals or running scripts.
 .B \-\-resume\-all
 Resume (SIGCONT) the processes a previous, abnormally terminated
 instance left stopped, then exit.
+If Waysuspend is running, it keeps running and may suspend them again.
 .TP
 .BI \-\-startup\-timeout= SEC
 Keep retrying to connect to the compositor for this many seconds
@@ -169,12 +171,15 @@ Re-read the configuration file. Everything stopped under the old rules
 is resumed; unfocused windows matching the new rules are suspended after
 their \fBsuspend_delay\fR. If the new file has errors, they are logged
 and the current configuration stays in force.
+If the terminal Waysuspend was started from was closed, resume all
+processes and exit instead.
 The systemd unit sends it on
 \fIsystemctl --user reload waysuspend\fR.
 .SH EXIT STATUS
 .TP
 .B 0
-Terminated by SIGTERM or SIGINT; all processes resumed.
+Terminated by SIGTERM, SIGINT or closing the terminal; all processes
+resumed.
 .TP
 .B 1
 Configuration error, no usable backend, or another instance is running.
@@ -347,6 +352,12 @@ execute the string as a command-line shell script.
 If the script execution is successful (exit status 0), proceed
 with process suspension, otherwise abort it.
 (Process resumption is never aborted.)
+Once
+.B exec_suspend
+has succeeded,
+.B exec_resume
+always follows, also when the window is closed or Waysuspend exits.
+Scripts run in the background and don't delay other applications.
 .IP
 The executed script gets passed via the environment the following
 variables:

@@ -9,12 +9,12 @@ use crate::proc;
 /// Hard limit after which a script (and its process group) is killed.
 pub const TIMEOUT: Duration = Duration::from_secs(20);
 
-pub struct ScriptEnv<'a> {
+pub struct ScriptEnv {
     pub pid: i32,
     pub window_id: u64,
-    pub wm_name: &'a str,
-    pub app_id: &'a str,
-    pub backend: &'a str,
+    pub wm_name: String,
+    pub app_id: String,
+    pub backend: &'static str,
 }
 
 /// Run `sh -c script` with the window's details in the environment (on top
@@ -32,8 +32,8 @@ pub fn run(script: &str, env: &ScriptEnv) -> i32 {
         .env("PID", env.pid.to_string())
         .env("XID", &wid) // Back-compat name
         .env("WINDOW_ID", &wid)
-        .env("WM_NAME", env.wm_name)
-        .env("APP_ID", env.app_id)
+        .env("WM_NAME", &env.wm_name)
+        .env("APP_ID", &env.app_id)
         .env("WAYSUSPEND_BACKEND", env.backend)
         .env("XSUSPENDER_BACKEND", env.backend) // Scripts written for xsuspender
         .env("LC_ALL", "C") // Speeds up locale-aware shell utils
@@ -84,8 +84,8 @@ mod tests {
         let env = ScriptEnv {
             pid: 42,
             window_id: 0x1a,
-            wm_name: "T",
-            app_id: "a",
+            wm_name: "T".into(),
+            app_id: "a".into(),
             backend: "x",
         };
         assert_eq!(run("exit 3", &env), 3);

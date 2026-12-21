@@ -104,7 +104,8 @@ impl Receiver {
     }
 }
 
-#[zbus::interface(name = "org.waysuspend.KWin")]
+// Handle calls strictly in order: 'Window' must precede its 'Activated'
+#[zbus::interface(name = "org.waysuspend.KWin", spawn = false)]
 impl Receiver {
     #[allow(clippy::too_many_arguments)]
     fn window(

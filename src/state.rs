@@ -132,7 +132,7 @@ fn flush_locked(st: &mut State) {
         return;
     }
     let path = file(st);
-    st.persisted.clear();
+    st.persisted.clear(); // Rewritten below; on failure, retry next time
     if st.stopped.is_empty() {
         let _ = fs::remove_file(&path);
         return;
@@ -140,7 +140,6 @@ fn flush_locked(st: &mut State) {
     let mut out = String::new();
     for (pid, start) in &st.stopped {
         out.push_str(&format!("{pid} {start}\n"));
-        st.persisted.insert(*pid);
     }
     // Atomic replace
     let tmp = path.with_extension("tmp");
@@ -152,15 +151,39 @@ fn flush_locked(st: &mut State) {
         .open(&tmp)
         .and_then(|mut f| f.write_all(out.as_bytes()))
         .and_then(|_| fs::rename(&tmp, &path));
-    if let Err(e) = res {
-        log::warn!("Cannot write state file: {e}");
+    match res {
+        Ok(()) => st.persisted.extend(st.stopped.keys()),
+        Err(e) => log::warn!("Cannot write state file: {e}"),
     }
 }
 
-/// SIGCONT every recorded process that is still the very same process.
+/// `--resume-all`: like `recover`, but a running daemon's record is left in
+/// place, or it couldn't recover those processes if it crashed later.
+pub fn resume_all() -> usize {
+    if lock() {
+        return recover();
+    }
+    log::warn!(
+        "waysuspend is running and will suspend applications again; stop it to prevent that"
+    );
+    resume_recorded(&with(|st| file(st)))
+}
+
+/// Resume what a previous run left stopped, and clear its record.
 pub fn recover() -> usize {
     let path = with(|st| file(st));
-    let Ok(text) = fs::read_to_string(&path) else {
+    let n = resume_recorded(&path);
+    let _ = fs::remove_file(&path);
+    with(|st| {
+        st.stopped.clear();
+        st.persisted.clear();
+    });
+    n
+}
+
+/// SIGCONT every recorded process that is still the very same process.
+fn resume_recorded(path: &std::path::Path) -> usize {
+    let Ok(text) = fs::read_to_string(path) else {
         return 0;
     };
     let mut n = 0;
@@ -180,11 +203,6 @@ pub fn recover() -> usize {
             n += 1;
         }
     }
-    let _ = fs::remove_file(&path);
-    with(|st| {
-        st.stopped.clear();
-        st.persisted.clear();
-    });
     n
 }
 
@@ -236,8 +254,8 @@ pub mod tests {
         let b = spawn("exec sleep 30");
         let (pa, pb) = (a.id() as i32, b.id() as i32);
         std::thread::sleep(Duration::from_millis(50));
-        assert!(proc::signal_pid(pa, libc::SIGSTOP));
-        assert!(proc::signal_pid(pb, libc::SIGSTOP));
+        assert!(proc::Proc::new(pa).signal(libc::SIGSTOP));
+        assert!(proc::Proc::new(pb).signal(libc::SIGSTOP));
         // Recorded synchronously, before any flush
         let path = dir().join("stopped");
         let text = fs::read_to_string(&path).unwrap();

@@ -39,6 +39,14 @@ struct X {
     conn: RustConnection,
     root: XWindow,
     atoms: Atoms,
+    hostname: String,
+}
+
+/// Is WM_CLIENT_MACHINE this host? Either name may be fully qualified.
+fn same_host(client: &str, host: &str) -> bool {
+    let short = |s: &str| s.split('.').next().unwrap_or("").to_ascii_lowercase();
+    let client = client.trim_end_matches('\0');
+    client.is_empty() || client == "localhost" || host.is_empty() || short(client) == short(host)
 }
 
 type XResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -83,6 +91,11 @@ impl X {
             .first()
             .copied()
             .unwrap_or(0) as i32;
+        // A remote client's PID (ssh -X) would name an unrelated local process
+        let machine = self.prop_bytes(win, AtomEnum::WM_CLIENT_MACHINE, AtomEnum::ANY)?;
+        if !same_host(&String::from_utf8_lossy(&machine), &self.hostname) {
+            w.pid = 0;
+        }
 
         let name = self.prop_bytes(win, self.atoms._NET_WM_NAME, self.atoms.UTF8_STRING)?;
         let name = if name.is_empty() {
@@ -143,7 +156,13 @@ fn start(tx: Tx, _probe: bool) -> Result<Box<dyn Backend>, String> {
         .map_err(|e| e.to_string())?
         .reply()
         .map_err(|e| e.to_string())?;
-    let x = X { conn, root, atoms };
+    let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+    let x = X {
+        conn,
+        root,
+        atoms,
+        hostname: hostname.trim().to_owned(),
+    };
     x.watch(root);
 
     let mut known: HashSet<XWindow> = x
@@ -206,4 +225,18 @@ fn start(tx: Tx, _probe: bool) -> Result<Box<dyn Backend>, String> {
         })
         .map_err(|e| e.to_string())?;
     Ok(Box::new(X11))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_host;
+
+    #[test]
+    fn remote_clients() {
+        assert!(same_host("laptop", "laptop"));
+        assert!(same_host("Laptop.example.org\0", "laptop"));
+        assert!(same_host("", "laptop")); // Property not set
+        assert!(!same_host("server", "laptop"));
+        assert!(!same_host("server.example.org", "laptop.example.org"));
+    }
 }

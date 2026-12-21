@@ -157,9 +157,8 @@ class Compositor:
         self.env["XDG_RUNTIME_DIR"] = self.runtime
         self.env["WAYSUSPEND_STATE_DIR"] = os.path.join(tmp, "state")
 
-    def spawn(self, cmd, env=None, **kw):
-        p = subprocess.Popen(cmd, env=env or self.env, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, **kw)
+    def spawn(self, cmd, env=None, tty=subprocess.DEVNULL, **kw):
+        p = subprocess.Popen(cmd, env=env or self.env, stdout=tty, stderr=tty, **kw)
         self.procs.append(p)
         return p
 
@@ -634,6 +633,48 @@ class TestMisc(unittest.TestCase):
 
                 self.assertEqual(d.stop(), 0)
                 self.assertNotEqual(it_state(victim.pid), "T", "left frozen on exit")
+            finally:
+                comp.stop()
+
+
+    def test_sighup_from_closed_terminal_exits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            comp = MockNiri(tmp)
+            comp.start()
+            master, slave = os.openpty()
+            try:
+                d = Daemon(comp.env, tmp, "niri")
+                p = comp.spawn([BIN(), "-c", d.conf, "-b", "niri"], stdin=slave,
+                               start_new_session=True, tty=slave)
+                os.close(slave)
+                self.assertIn(b"Using backend", os.read(master, 4096))
+                time.sleep(0.3)
+                p.send_signal(signal.SIGHUP)        # Terminal is alive: reload
+                self.assertIn(b"reloaded", os.read(master, 4096))
+                os.close(master)                    # Terminal closes
+                p.send_signal(signal.SIGHUP)
+                self.assertEqual(p.wait(5), 0)
+            finally:
+                comp.stop()
+
+    def test_resume_all_keeps_record_of_running_daemon(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            comp = MockNiri(tmp)
+            comp.start()
+            try:
+                victim = comp.open_window("xsusvictim", "Victim")
+                d = Daemon(comp.env, tmp, "niri")
+                d.start()
+                comp.open_window("other", "Other")
+                self.assertTrue(wait_for(lambda: it_state(victim.pid) == "T", 5))
+                r = subprocess.run([BIN(), "--resume-all"], env=comp.env,
+                                   capture_output=True, text=True, timeout=10)
+                self.assertIn("Resumed 1", r.stdout)
+                self.assertNotEqual(it_state(victim.pid), "T")
+                with open(os.path.join(tmp, "state", "stopped")) as f:
+                    self.assertIn(str(victim.pid), f.read())
+                self.assertEqual(d.stop(), 0)
+                self.assertFalse(os.path.exists(os.path.join(tmp, "state", "stopped")))
             finally:
                 comp.stop()
 

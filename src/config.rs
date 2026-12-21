@@ -1,6 +1,7 @@
 //! Configuration file (INI / GKeyFile syntax, compatible with waysuspend 1.x/2.x).
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use regex::Regex;
 
@@ -119,11 +120,11 @@ impl Rule {
     }
 }
 
-pub struct Rules(pub Vec<Rule>);
+pub struct Rules(pub Vec<Rc<Rule>>);
 
 impl Rules {
-    pub fn for_window(&self, w: &Window) -> Option<usize> {
-        self.0.iter().position(|r| r.matches(w))
+    pub fn for_window(&self, w: &Window) -> Option<&Rc<Rule>> {
+        self.0.iter().find(|r| r.matches(w))
     }
 
     pub fn any_downclocks(&self) -> bool {
@@ -306,7 +307,7 @@ pub fn parse_str(text: &str) -> (Rules, Vec<String>) {
         let mut rule = defaults.clone();
         rule.name = name.clone();
         errors.extend(read_section(name, entries, &mut rule));
-        rules.push(rule);
+        rules.push(Rc::new(rule));
     }
     if rules.is_empty() {
         errors.push("No configuration rules found. Nothing to do.".into());
@@ -376,7 +377,7 @@ mod tests {
              [Titled]\nmatch_wm_name_contains = - Oracle VM\nmatch_wm_class_contains = VirtualBox\n",
         );
         assert!(errs.is_empty(), "{errs:?}");
-        let name = |w: &Window| rules.for_window(w).map(|i| rules.0[i].name.clone());
+        let name = |w: &Window| rules.for_window(w).map(|r| r.name.clone());
         assert_eq!(
             name(&win("M", "firefox", "firefox", "firefox")).unwrap(),
             "Firefox"

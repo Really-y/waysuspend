@@ -29,8 +29,10 @@ pub enum Event {
     Lost(&'static str, String),
     /// On battery power?
     Power(bool),
-    /// Termination signal received.
+    /// Termination signal, or SIGHUP (reload), received.
     Signal(i32),
+    /// Nothing happened in the window system, but there is work to do.
+    Wake,
 }
 
 pub type Tx = Sender<Event>;
