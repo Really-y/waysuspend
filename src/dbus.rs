@@ -26,14 +26,13 @@ fn unescape(value: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// The Unix socket of a D-Bus address ("unix:path=…" or "unix:abstract=…";
-/// the first usable one of a ';'-separated list). None for anything else.
-pub fn socket_addr(address: &str) -> Option<SocketAddr> {
+/// The Unix sockets in a D-Bus address (a ';'-separated list of
+/// "unix:path=…", "unix:abstract=…" and other transports, which are skipped).
+pub fn socket_addrs(address: &str) -> Vec<SocketAddr> {
     use std::os::linux::net::SocketAddrExt;
     use std::os::unix::ffi::OsStrExt;
-    address.split(';').find_map(|entry| {
-        let params = entry.strip_prefix("unix:")?;
-        params.split(',').find_map(|kv| {
+    let parse = |entry: &str| {
+        entry.strip_prefix("unix:")?.split(',').find_map(|kv| {
             let (key, value) = kv.split_once('=')?;
             let value = unescape(value)?;
             match key {
@@ -42,17 +41,21 @@ pub fn socket_addr(address: &str) -> Option<SocketAddr> {
                 _ => None,
             }
         })
-    })
+    };
+    address.split(';').filter_map(parse).collect()
 }
 
 fn connect(address: &str) -> zbus::Result<Connection> {
-    match socket_addr(address) {
-        Some(addr) => {
-            let stream =
-                UnixStream::connect_addr(&addr).map_err(|e| zbus::Error::InputOutput(e.into()))?;
-            Builder::async_io_unix_stream(stream).build()
+    let mut error = None;
+    for addr in socket_addrs(address) {
+        match UnixStream::connect_addr(&addr) {
+            Ok(stream) => return Builder::async_io_unix_stream(stream).build(),
+            Err(e) => error = Some(zbus::Error::InputOutput(e.into())),
         }
-        // Other transports (tcp, launchd, …): let zbus do it
+    }
+    match error {
+        Some(e) => Err(e),
+        // Other transports (tcp, …): let zbus do it
         None => Builder::address(address)?.build(),
     }
 }
@@ -69,17 +72,11 @@ pub fn system() -> zbus::Result<Connection> {
 }
 
 pub fn session() -> zbus::Result<Connection> {
-    match env_address("DBUS_SESSION_BUS_ADDRESS") {
-        Some(address) => connect(&address),
-        None => {
-            let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-                .ok_or_else(|| zbus::Error::Address("No session bus address".into()))?;
-            let path = std::path::Path::new(&runtime).join("bus");
-            let stream =
-                UnixStream::connect(path).map_err(|e| zbus::Error::InputOutput(e.into()))?;
-            Builder::async_io_unix_stream(stream).build()
-        }
-    }
+    connect(&env_address("DBUS_SESSION_BUS_ADDRESS").unwrap_or_else(|| {
+        let runtime = env_address("XDG_RUNTIME_DIR")
+            .unwrap_or_else(|| format!("/run/user/{}", unsafe { libc::geteuid() }));
+        format!("unix:path={runtime}/bus")
+    }))
 }
 
 #[cfg(test)]
@@ -89,16 +86,18 @@ mod tests {
 
     #[test]
     fn addresses() {
-        let p = socket_addr("unix:path=/run/dbus/system_bus_socket").unwrap();
+        let one = |a| socket_addrs(a).into_iter().next();
+        let p = one("unix:path=/run/dbus/system_bus_socket").unwrap();
         assert_eq!(
             p.as_pathname().unwrap(),
             std::path::Path::new("/run/dbus/system_bus_socket")
         );
-        let a = socket_addr("unix:abstract=/tmp/dbus-x%2dy,guid=abc").unwrap();
+        let a = one("unix:abstract=/tmp/dbus-x%2dy,guid=abc").unwrap();
         assert_eq!(a.as_abstract_name().unwrap(), b"/tmp/dbus-x-y");
-        let l = socket_addr("tcp:host=h,port=1;unix:guid=1,path=/b").unwrap();
+        let l = one("tcp:host=h,port=1;unix:guid=1,path=/b").unwrap();
         assert_eq!(l.as_pathname().unwrap(), std::path::Path::new("/b"));
-        assert!(socket_addr("tcp:host=localhost,port=1").is_none());
-        assert!(socket_addr("unix:path=/x%zz").is_none());
+        assert_eq!(socket_addrs("unix:path=/a;unix:path=/b").len(), 2);
+        assert!(one("tcp:host=localhost,port=1").is_none());
+        assert!(one("unix:path=/x%zz").is_none());
     }
 }

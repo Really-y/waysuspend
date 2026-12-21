@@ -663,6 +663,9 @@ only_on_battery = true
 [Busy]
 match_app_id_contains = busyapp
 
+[Victim]
+match_app_id_contains = xsusvictim
+
 [Game One]
 match_app_id_contains = gameone
 game_mode = true
@@ -830,6 +833,49 @@ def make_game_case(comp):
 for _c in (MockHyprland, MockNiri):
     globals()[f"TestGameMode_{_c.name.replace('-', '_')}"] = make_game_case(_c)
 del _c
+
+
+class GameModeReal(GameModeBase):
+    """The same against real compositors, where focus follows opening and
+    closing windows."""
+
+    def setUp(self):
+        for tool in filter(None, [self.COMPOSITOR.binary]
+                           + list(getattr(self.COMPOSITOR, "tools", ()))):
+            if not shutil.which(tool):
+                self.skipTest(f"{tool} not installed")
+        super().setUp()
+
+    def test_game_session(self):
+        app = self.comp.open_window("xsusvictim", "App", busy=True)
+        time.sleep(0.7)
+        self.daemon.start()
+        self.assertEqual(self.daemon.backend_used(), self.comp.backend)
+        time.sleep(1.5)
+        self.assertNotEqual(proc_state(app.pid), "T", "focused app suspended" + self.log())
+
+        game = self.comp.open_window("gameone", "Game One")
+        self.assertState(app.pid, True, 3, "background app not frozen by the game")
+        self.assertStaysStopped(app.pid, 1.5, "background app woken during game mode")
+
+        # Started while the game is already focused: whatever order the
+        # compositor lists the windows in, the app must be frozen
+        self.assertEqual(self.daemon.stop(), 0, self.log())
+        self.assertState(app.pid, False, 1, "left frozen after SIGTERM")
+        self.daemon.start()
+        self.assertState(app.pid, True, 4, "app not frozen when starting mid-game")
+        self.assertNotEqual(proc_state(game.pid), "T", "game frozen" + self.log())
+
+        # Quitting the game ends game mode; on AC the app runs again
+        game.terminate()
+        game.wait(5)
+        self.assertState(app.pid, False, 3, "app not resumed after the game quit")
+
+
+for _c in (Sway, SwayWlr, SwayXWayland, Labwc, KWin, X11):
+    _n = f"TestGameModeReal_{_c.name.replace('-', '_')}"
+    globals()[_n] = type(_n, (GameModeReal, unittest.TestCase), {"COMPOSITOR": _c})
+del _c, _n
 
 
 class TestGameModeProfile(GameModeBase, unittest.TestCase):

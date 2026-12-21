@@ -432,6 +432,13 @@ wake-ups.
 Frozen applications submit no GPU work and use no CPU, so a background
 browser playing video or an idle Electron app no longer takes GPU time
 and CPU from the game, which reduces frame drops and stutter.
+Video memory allocated by frozen applications stays allocated.
+.PP
+The program that started the game (e.g. Steam, Lutris or a terminal) is
+never frozen by game mode, even if it matches a rule, because stopping it
+could stop the game too.
+Applications that open a window in the background during the game are
+frozen after 2 seconds.
 .PP
 When the game loses focus or closes, game mode ends: the applications
 it froze are resumed, unless their own rule would keep them suspended
@@ -449,22 +456,26 @@ Use
 to see which applications use the GPU; game rules are listed as
 \fIName (game)\fR.
 .PP
-Steam games running under X11 or XWayland have a WM_CLASS of
+Windows games run by Steam (Proton) have a WM_CLASS of
 \fIsteam_app_\fR<\fIid\fR>, so a rule like the following covers all of
-them:
+them (native Linux games have names of their own).
+With
+.B send_signals = false
+the game itself is never frozen when it isn't focused:
 .PP
 .in +4
 .EX
 [Steam games]
 match_app_id_contains = steam_app_
 game_mode = true
+send_signals = false
 game_power_profile = performance
 .EE
 .in
 .PP
 Games run through
 .BR gamescope (1)
-can be matched with \fIgamescope\fR; Wine, Proton and Lutris games
+can be matched with \fIgamescope\fR; Wine and Lutris games
 often have a WM_CLASS ending in \fI.exe\fR (match that with care: it
 matches every Windows program).
 .PP
@@ -527,7 +538,7 @@ play, such as voice chat or music players.
 If Waysuspend is killed during game mode, a
 .B game_power_profile
 other than \fIperformance\fR or \fIpower-saver\fR (or any profile, with
-power-profiles-daemon older than 0.20) stays changed until set back,
+power-profiles-daemon older than 0.9) stays changed until set back,
 e.g. with
 .IR "powerprofilesctl set balanced" .
 .IP \[bu] 2

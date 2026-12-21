@@ -17,6 +17,8 @@
 * `waysuspend --toggle-game-mode` (or `SIGUSR1`) turns game mode on or off
   for the focused window, for games without a rule; bind it to a hotkey.
 * `--list-windows` shows game rules as `Name (game)`.
+* The program that started the game (Steam, Lutris, a terminal, …) is never
+  frozen by game mode; apps opening windows meanwhile are, after 2 s.
 * Example configuration: a `[Steam games]` preset (`steam_app_`).
 * Fix: with UPower (or on KDE), the daemon woke up twice a second, from a
   thread zbus started to connect to D-Bus. waysuspend now connects the

@@ -1,46 +1,111 @@
 //! Power profile switching for game mode: power-profiles-daemon over D-Bus
-//! (system bus), e.g. "performance" while a game is focused, so the CPU and
-//! GPU run at full clocks.
+//! (system bus), e.g. "performance" while a game is focused.
 //!
 //! "performance" and "power-saver" are *held* (`HoldProfile`): the daemon
 //! drops a hold by itself when its holder's bus connection goes away, so a
 //! crashed or killed waysuspend can't leave the system stuck in performance
 //! mode. That connection stays open only while the hold lasts; when idle it
 //! causes no wake-ups. Other profiles, or a daemon without `HoldProfile`
-//! (older power-profiles-daemon), fall back to setting `ActiveProfile` with
-//! a connection per call. Without the `dbus` feature, `powerprofilesctl` is
-//! used if it is installed (no hold: a crash leaves the profile changed).
+//! (power-profiles-daemon before 0.9), fall back to setting `ActiveProfile`
+//! with a connection per call. Without the `dbus` feature,
+//! `powerprofilesctl` is used if it is installed (no hold: a crash leaves the
+//! profile changed).
 
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Duration;
 
 use crate::proc::DRY_RUN;
 
-/// Switch the system power profile to `name` (e.g. "performance").
-/// Returns the profile that was active before, to pass to [`restore`] when
-/// game mode ends; None if switching is unavailable or failed (logged), or
-/// the profile already was `name`. A hold from an earlier call is released
-/// first.
-pub fn set(name: &str) -> Option<String> {
-    let name = name.trim();
-    if name.is_empty() {
-        return None;
-    }
-    if DRY_RUN.load(Ordering::Relaxed) {
-        log::info!("[dry-run] set power profile '{name}'");
-        return None;
-    }
-    imp::set(name)
+/// Applies profile requests, in order, on a thread of its own: a slow or
+/// hanging power-profiles-daemon must never delay freezing or resuming apps.
+/// The thread is started by the first game that wants a profile.
+#[derive(Default)]
+pub struct Switcher {
+    worker: Option<(Sender<Option<String>>, Receiver<()>)>,
 }
 
-/// End what [`set`] did: release the hold if there is one (the daemon then
-/// goes back to the profile from before it), else switch back to `prev`.
-pub fn restore(prev: &str) {
-    let prev = prev.trim();
-    if DRY_RUN.load(Ordering::Relaxed) {
-        log::info!("[dry-run] restore power profile '{prev}'");
-        return;
+impl Switcher {
+    /// Switch to this profile; None: back to the one from before game mode.
+    pub fn request(&mut self, name: Option<&str>) {
+        if self.worker.is_none() && name.is_none() {
+            return;
+        }
+        if DRY_RUN.load(Ordering::Relaxed) {
+            if let Some(name) = name {
+                log::info!("[dry-run] power profile '{name}' during game mode");
+            }
+            return;
+        }
+        if self.worker.is_none() {
+            let (tx, rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            let spawned = std::thread::Builder::new()
+                .name("profile".into())
+                .spawn(move || {
+                    work(rx);
+                    let _ = done_tx.send(());
+                });
+            if let Err(e) = spawned {
+                log::warn!("Cannot switch the power profile: {e}");
+                return;
+            }
+            self.worker = Some((tx, done_rx));
+        }
+        if let Some((tx, _)) = &self.worker {
+            let _ = tx.send(name.map(str::to_owned));
+        }
     }
-    imp::restore(prev);
+
+    /// Put the original profile back before exiting (waits a little for it).
+    pub fn finish(&mut self) {
+        if let Some((tx, done)) = self.worker.take() {
+            drop(tx);
+            if done.recv_timeout(Duration::from_secs(2)).is_err() {
+                log::warn!("power-profiles-daemon doesn't respond; not waiting for it");
+            }
+        }
+    }
+}
+
+fn work(rx: Receiver<Option<String>>) {
+    let mut state = Applied::default();
+    while let Ok(next) = rx.recv() {
+        // Only the latest request matters (rapid focus changes)
+        let next = rx.try_iter().last().unwrap_or(next);
+        state.apply(next, imp::set, imp::restore);
+    }
+    state.apply(None, imp::set, imp::restore);
+}
+
+#[derive(Default)]
+struct Applied {
+    wanted: Option<String>,
+    /// (previous profile, the one it was changed to)
+    changed: Option<(String, String)>,
+}
+
+impl Applied {
+    /// `set` returns the previous profile if it changed anything; `restore`
+    /// takes that and the name it was changed to.
+    fn apply(
+        &mut self,
+        next: Option<String>,
+        set: impl Fn(&str) -> Option<String>,
+        restore: impl Fn(&str, &str),
+    ) {
+        if next == self.wanted {
+            return;
+        }
+        // Always start over from the original profile
+        if let Some((prev, name)) = self.changed.take() {
+            restore(&prev, &name);
+        }
+        if let Some(name) = &next {
+            self.changed = set(name).map(|prev| (prev, name.clone()));
+        }
+        self.wanted = next;
+    }
 }
 
 #[cfg(feature = "dbus")]
@@ -131,9 +196,6 @@ mod imp {
     /// Switch to `name` using `conn`, which is kept while a hold lasts.
     /// Previous profile on success.
     pub(super) fn set_on(conn: Connection, name: &str) -> Option<String> {
-        if let Some(old) = take_hold() {
-            release(old);
-        }
         let Some((svc, p, prev)) = find(&conn) else {
             log::debug!("power-profiles-daemon not available; not switching to '{name}'");
             return None;
@@ -179,13 +241,16 @@ mod imp {
         }
     }
 
-    /// Release the hold, if any; else switch back to `prev` using `connect`.
-    pub(super) fn restore_with(connect: impl FnOnce() -> Option<Connection>, prev: &str) {
+    /// End what `set_on` did: release the hold, if any (the daemon then goes
+    /// back to the profile from before it); else switch from `name` back to
+    /// `prev` using `connect`, unless the user chose another one meanwhile.
+    pub(super) fn restore_with(
+        connect: impl FnOnce() -> Option<Connection>,
+        prev: &str,
+        name: &str,
+    ) {
         if let Some(hold) = take_hold() {
             release(hold);
-            return;
-        }
-        if prev.is_empty() {
             return;
         }
         let Some(conn) = connect() else { return };
@@ -193,7 +258,8 @@ mod imp {
             log::debug!("power-profiles-daemon not available; cannot restore '{prev}'");
             return;
         };
-        if current == prev {
+        if current != name {
+            log::debug!("Power profile is '{current}' by now; leaving it");
             return;
         }
         match p.set_property("ActiveProfile", prev) {
@@ -219,8 +285,8 @@ mod imp {
         set_on(system()?, name)
     }
 
-    pub(super) fn restore(prev: &str) {
-        restore_with(system, prev);
+    pub(super) fn restore(prev: &str, name: &str) {
+        restore_with(system, prev, name);
     }
 }
 
@@ -256,9 +322,9 @@ mod imp {
         Some(prev)
     }
 
-    pub(super) fn restore(prev: &str) {
-        if prev.is_empty() || ctl(&["get"]).is_some_and(|cur| cur == prev) {
-            return;
+    pub(super) fn restore(prev: &str, name: &str) {
+        if ctl(&["get"]).is_none_or(|current| current != name) {
+            return; // The user chose another one meanwhile
         }
         match ctl(&["set", prev]) {
             Some(_) => log::info!("Power profile restored to {prev}"),
@@ -269,6 +335,7 @@ mod imp {
 
 #[cfg(all(test, feature = "dbus"))]
 mod tests {
+    use std::cell::RefCell;
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader};
     use std::process::{Child, Command, Stdio};
@@ -386,7 +453,10 @@ mod tests {
         assert_eq!(set_on(client(), "performance"), None);
         assert_eq!(set_on(client(), "turbo"), None);
         assert_eq!(*active.lock().unwrap(), "performance");
-        restore_with(|| Some(client()), &prev.unwrap());
+        // ... but a profile the user picked meanwhile is left alone
+        restore_with(|| Some(client()), "balanced", "power-saver");
+        assert_eq!(*active.lock().unwrap(), "performance");
+        restore_with(|| Some(client()), &prev.unwrap(), "performance");
         assert_eq!(*active.lock().unwrap(), "balanced");
         drop(legacy);
 
@@ -399,15 +469,11 @@ mod tests {
         assert_eq!(prev.as_deref(), Some("balanced"));
         assert_eq!(next(&rx), "ActiveProfile=performance");
         // Releasing the hold returns to the profile from before it
-        restore_with(|| None, "ignored");
+        restore_with(|| None, "ignored", "performance");
         assert_eq!(next(&rx), "ActiveProfile=balanced");
 
-        // Non-holdable profiles are set; switching releases an earlier hold
         assert_eq!(set_on(client(), "power-saver").as_deref(), Some("balanced"));
         assert_eq!(next(&rx), "ActiveProfile=power-saver");
-        assert_eq!(set_on(client(), "performance").as_deref(), Some("balanced"));
-        assert_eq!(next(&rx), "ActiveProfile=balanced");
-        assert_eq!(next(&rx), "ActiveProfile=performance");
 
         // Losing the connection (a crash) releases the hold too
         assert!(drop_hold_connection());
@@ -415,5 +481,34 @@ mod tests {
 
         let _ = ppd.kill();
         let _ = ppd.wait();
+    }
+
+    #[test]
+    fn games_start_over_from_the_original_profile() {
+        let run = |requests: &[Option<&str>]| {
+            let log = RefCell::new(vec!["saver".to_owned()]);
+            let mut state = super::Applied::default();
+            for r in requests {
+                state.apply(
+                    r.map(str::to_owned),
+                    |name| {
+                        let current = log.borrow().last().unwrap().clone();
+                        (current != name).then(|| {
+                            log.borrow_mut().push(name.to_owned());
+                            current
+                        })
+                    },
+                    |prev, _| log.borrow_mut().push(prev.to_owned()),
+                );
+            }
+            log.into_inner()
+        };
+        // Game -> other game with another profile -> exit
+        assert_eq!(
+            run(&[Some("fast"), Some("fast"), Some("balanced"), None]),
+            ["saver", "fast", "saver", "balanced", "saver"]
+        );
+        // Already in the wanted profile: nothing to do or undo
+        assert_eq!(run(&[Some("saver"), None]), ["saver"]);
     }
 }

@@ -48,6 +48,24 @@ pub fn ppid(pid: i32) -> i32 {
         .unwrap_or(0)
 }
 
+/// Is one of the processes the other, or an ancestor of it?
+pub fn related(a: i32, b: i32) -> bool {
+    let descends = |mut pid: i32, from: i32| {
+        // Bounded: the chain may change under us
+        for _ in 0..64 {
+            if pid <= 1 {
+                return false;
+            }
+            if pid == from {
+                return true;
+            }
+            pid = ppid(pid);
+        }
+        false
+    };
+    a > 1 && b > 1 && (descends(a, b) || descends(b, a))
+}
+
 pub fn state(pid: i32) -> Option<char> {
     stat_fields(pid).and_then(|f| f.first()?.chars().next())
 }
