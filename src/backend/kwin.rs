@@ -197,7 +197,7 @@ impl Backend for KWin {
 }
 
 fn start(tx: Tx, probe: bool) -> Result<Box<dyn Backend>, String> {
-    let conn = Connection::session().map_err(|e| e.to_string())?;
+    let conn = crate::dbus::session().map_err(|e| e.to_string())?;
     let dbus = DBusProxy::new(&conn).map_err(|e| e.to_string())?;
     let kwin_name = BusName::try_from(KWIN).unwrap();
     let owner = dbus

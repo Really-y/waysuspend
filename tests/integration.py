@@ -293,6 +293,7 @@ class KWin(Compositor):
 
 class X11(Compositor):
     name, backend, binary = "x11", "x11", "Xvfb"
+    tools = ("openbox", "xterm")
 
     def start(self):
         for n in range(90, 120):
@@ -481,7 +482,7 @@ class Lifecycle:
 
     def setUp(self):
         comp = self.COMPOSITOR
-        for tool in filter(None, [comp.binary]):
+        for tool in filter(None, [comp.binary] + list(getattr(comp, "tools", ()))):
             if not shutil.which(tool):
                 self.skipTest(f"{tool} not installed")
         self.tmp = tempfile.mkdtemp(prefix=f"xsus-{comp.name}-")
@@ -647,6 +648,256 @@ class TestUPower(unittest.TestCase):
 
 
 it_state = proc_state
+
+
+# ---------------------------------------------------------------------------
+# Game mode
+
+GAME_CONFIG = """
+[Default]
+suspend_delay = 1
+resume_every = 1
+resume_for = 1
+only_on_battery = true
+
+[Busy]
+match_app_id_contains = busyapp
+
+[Game One]
+match_app_id_contains = gameone
+game_mode = true
+{profile}
+
+[Game Two]
+match_app_id_contains = gametwo
+game_mode = true
+"""
+
+
+def private_system_bus(env):
+    """Start a private bus as the 'system' bus in env; returns its PID."""
+    out = subprocess.run(["dbus-daemon", "--session", "--fork", "--print-address=1",
+                          "--print-pid=1"], capture_output=True, text=True, check=True)
+    addr, pid = out.stdout.split()[:2]
+    env["DBUS_SYSTEM_BUS_ADDRESS"] = addr
+    return int(pid)
+
+
+class LineReader:
+    """Collects a helper's stdout lines on a thread, for waiting with a timeout."""
+
+    def __init__(self, proc):
+        self.lines = []
+        threading.Thread(target=self._read, args=(proc.stdout,), daemon=True).start()
+
+    def _read(self, stream):
+        for line in stream:
+            self.lines.append(line.strip())
+
+    def wait(self, line, after=0, timeout=5):
+        return wait_for(lambda: line in self.lines[after:], timeout)
+
+    def last(self, prefix):
+        return next((l for l in reversed(self.lines) if l.startswith(prefix)), None)
+
+
+class GameModeBase:
+    """Game mode against the protocol mocks, on AC (mock UPower on a private
+    system bus): nothing would be suspended outside game mode."""
+    COMPOSITOR = None
+    PROFILE = ""
+
+    def setUp(self):
+        if not shutil.which("dbus-daemon"):
+            self.skipTest("dbus-daemon not installed")
+        self.tmp = tempfile.mkdtemp(prefix=f"xsus-game-{self.COMPOSITOR.name}-")
+        self.comp = self.COMPOSITOR(self.tmp)
+        self.comp.start()
+        self.dbus_pid = private_system_bus(self.comp.env)
+        self.upower = subprocess.Popen([HELPER("mock_upower")], env=self.comp.env,
+                                       stdout=subprocess.PIPE, text=True)
+        self.assertEqual(self.upower.stdout.readline().strip(), "ready")
+        self.daemon = Daemon(self.comp.env, self.tmp, self.comp.backend)
+        with open(self.daemon.conf, "w") as f:
+            f.write(GAME_CONFIG.format(profile=self.PROFILE))
+
+    def tearDown(self):
+        self.daemon.stop(signal.SIGKILL)
+        self.comp.stop()
+        self.upower.kill()
+        self.upower.wait(5)
+        os.kill(self.dbus_pid, signal.SIGTERM)
+        if os.environ.get("KEEP_TMP"):
+            print("kept", self.tmp)
+        else:
+            shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def log(self):
+        return "\n--- daemon log ---\n" + self.daemon.output()[-3000:]
+
+    def assertState(self, pid, stopped, timeout, msg):
+        if stopped:
+            ok = wait_for(lambda: proc_state(pid) == "T", timeout)
+        else:
+            ok = wait_for(lambda: proc_state(pid) not in ("T", None), timeout)
+        if not ok:
+            self.fail(f"{msg}: pid {pid} state={proc_state(pid)}" + self.log())
+
+    def assertStaysStopped(self, pid, seconds, msg):
+        """Stopped the whole time (no periodic resume_every wake-up)."""
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            state = proc_state(pid)
+            if state != "T":
+                self.fail(f"{msg}: pid {pid} state={state}" + self.log())
+            time.sleep(0.02)
+
+    def focus(self, proc):
+        self.comp.set_active(proc.wid)
+
+    def toggle(self):
+        return subprocess.run([BIN(), "--toggle-game-mode"], env=self.comp.env,
+                              capture_output=True, text=True, timeout=10)
+
+
+
+class GameMode(GameModeBase):
+    def test_freezes_background_apps_on_ac(self):
+        busy = self.comp.open_window("busyapp", "Busy", busy=True)
+        self.daemon.start()
+        time.sleep(0.3)
+        game = self.comp.open_window("gameone", "Game One")   # Focused
+        self.assertState(busy.pid, True, 0.5, "background app not frozen at once in game mode")
+        self.assertStaysStopped(busy.pid, 2.5, "background app woken during game mode")
+        self.assertIn("Game mode on", self.daemon.output())
+
+        self.focus(busy)
+        self.assertState(busy.pid, False, 1, "app not resumed when focused")
+        self.assertIn("Game mode off", self.daemon.output())
+        # On AC with only_on_battery: neither app is suspended any more
+        time.sleep(1.5)
+        self.assertNotEqual(proc_state(game.pid), "T", "game suspended on AC" + self.log())
+        self.assertNotEqual(proc_state(busy.pid), "T")
+
+    def test_game_to_game_thaws_nothing(self):
+        busy = self.comp.open_window("busyapp", "Busy", busy=True)
+        self.daemon.start()
+        time.sleep(0.3)
+        one = self.comp.open_window("gameone", "Game One")
+        self.assertState(busy.pid, True, 0.5, "background app not frozen")
+        two = self.comp.open_window("gametwo", "Game Two")    # Game -> game
+        self.assertStaysStopped(busy.pid, 1.5, "background app resumed between games")
+        self.assertState(one.pid, True, 0.5, "previous game not frozen by the new one")
+
+        self.focus(busy)    # Leave game mode: everything held is resumed (AC)
+        self.assertState(busy.pid, False, 1, "app not resumed")
+        self.assertState(one.pid, False, 1, "first game not resumed after game mode")
+        self.assertNotEqual(proc_state(two.pid), "T")
+
+    def test_toggle(self):
+        busy = self.comp.open_window("busyapp", "Busy", busy=True)
+        self.comp.open_window("plainapp", "No rule")          # Focused, not a game
+        self.daemon.start()
+        time.sleep(1.5)
+        self.assertNotEqual(proc_state(busy.pid), "T", "suspended on AC" + self.log())
+
+        r = self.toggle()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(str(self.daemon.proc.pid), r.stdout)
+        self.assertState(busy.pid, True, 1, "--toggle-game-mode didn't freeze others")
+        self.assertStaysStopped(busy.pid, 1.5, "woken during manual game mode")
+
+        r = self.toggle()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertState(busy.pid, False, 1, "second toggle didn't resume others")
+        self.assertIsNone(self.daemon.proc.poll(), "daemon died on SIGUSR1" + self.log())
+
+    def test_sigterm_in_game_mode_resumes(self):
+        busy = self.comp.open_window("busyapp", "Busy", busy=True)
+        self.daemon.start()
+        time.sleep(0.3)
+        self.comp.open_window("gameone", "Game One")
+        self.assertState(busy.pid, True, 0.5, "background app not frozen")
+        self.assertEqual(self.daemon.stop(), 0, self.log())
+        self.assertState(busy.pid, False, 1, "left frozen after SIGTERM in game mode")
+
+
+def make_game_case(comp):
+    return type(f"TestGameMode_{comp.name.replace('-', '_')}", (GameMode, unittest.TestCase),
+                {"COMPOSITOR": comp})
+
+
+for _c in (MockHyprland, MockNiri):
+    globals()[f"TestGameMode_{_c.name.replace('-', '_')}"] = make_game_case(_c)
+del _c
+
+
+class TestGameModeProfile(GameModeBase, unittest.TestCase):
+    """game_power_profile against a mock power-profiles-daemon on a private system bus"""
+    COMPOSITOR = MockNiri
+    PROFILE = "game_power_profile = performance"
+
+    def setUp(self):
+        super().setUp()
+        self.ppd = subprocess.Popen([HELPER("mock_power_profiles")], env=self.comp.env,
+                                    stdout=subprocess.PIPE, text=True)
+        self.ppd_out = LineReader(self.ppd)
+        self.assertTrue(self.ppd_out.wait("ready"), "mock power-profiles-daemon didn't start")
+
+    def tearDown(self):
+        self.ppd.kill()
+        self.ppd.wait(5)
+        super().tearDown()
+
+    def profile_is(self, name, timeout=3):
+        return wait_for(lambda: self.ppd_out.last("ActiveProfile=") == f"ActiveProfile={name}",
+                        timeout)
+
+    def mock_supports_hold(self):
+        r = subprocess.run(["dbus-send", "--system", "--print-reply",
+                            "--dest=org.freedesktop.UPower.PowerProfiles",
+                            "/org/freedesktop/UPower/PowerProfiles",
+                            "org.freedesktop.DBus.Introspectable.Introspect"],
+                           env=self.comp.env, capture_output=True, text=True, timeout=5)
+        return "HoldProfile" in r.stdout
+
+    def test_power_profile(self):
+        busy = self.comp.open_window("busyapp", "Busy", busy=True)
+        self.daemon.start()
+        time.sleep(0.3)
+        game = self.comp.open_window("gameone", "Game One")
+        self.assertTrue(self.profile_is("performance"), "profile not switched" + self.log())
+        self.assertState(busy.pid, True, 0.5, "background app not frozen")
+
+        self.focus(busy)    # Leave game mode
+        self.assertTrue(self.profile_is("balanced"), "profile not restored" + self.log())
+        self.focus(game)
+        self.assertTrue(self.profile_is("performance"), "profile not switched again" + self.log())
+
+        # Graceful exit in game mode: apps resumed, profile restored
+        self.assertEqual(self.daemon.stop(), 0, self.log())
+        self.assertTrue(self.profile_is("balanced"), "profile not restored on exit" + self.log())
+        self.assertState(busy.pid, False, 1, "left frozen after SIGTERM")
+
+        # SIGKILL in game mode: only a ppd profile hold is released by the bus
+        if not self.mock_supports_hold():
+            self.skipTest("mock power-profiles-daemon has no HoldProfile (crash case untested)")
+        self.daemon.start()    # The game is focused at startup -> game mode at once
+        self.assertTrue(self.profile_is("performance"), "profile not switched at startup"
+                        + self.log())
+        self.daemon.stop(signal.SIGKILL)
+        self.assertTrue(self.profile_is("balanced"),
+                        "profile hold not released after SIGKILL" + self.log())
+
+
+class TestToggleNoDaemon(unittest.TestCase):
+    def test_no_instance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, WAYSUSPEND_STATE_DIR=tmp, XDG_RUNTIME_DIR=tmp)
+            r = subprocess.run([BIN(), "--toggle-game-mode"], env=env, capture_output=True,
+                               text=True, timeout=10)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("No waysuspend instance", r.stderr)
 
 
 def main():

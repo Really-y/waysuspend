@@ -21,9 +21,9 @@ pub fn sysfs_on_ac() -> bool {
 
 #[cfg(feature = "dbus")]
 fn try_upower(tx: &Tx) -> bool {
-    use zbus::blocking::{Connection, Proxy};
+    use zbus::blocking::Proxy;
     let setup = || -> zbus::Result<(Proxy<'static>, bool)> {
-        let conn = Connection::system()?;
+        let conn = crate::dbus::system()?;
         let proxy = Proxy::new_owned(
             conn,
             "org.freedesktop.UPower",

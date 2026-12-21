@@ -410,6 +410,10 @@ If set (e.g. \fIperformance\fR), switch the system power profile of
 .BR power-profiles-daemon (8)
 to this profile while a game matching the rule is focused, and restore
 the previous profile when game mode ends.
+\fIperformance\fR and \fIpower-saver\fR are held with the daemon's
+.B HoldProfile
+call, which it releases by itself should Waysuspend be killed; other
+profiles are set and set back.
 Valid names are those listed by
 .IR "powerprofilesctl list" :
 usually \fIperformance\fR, \fIbalanced\fR and \fIpower-saver\fR.
@@ -435,6 +439,8 @@ anyway (e.g. on battery power), in which case their usual
 .B resume_every
 timers start again.
 Switching between two game windows doesn't resume anything.
+If focus goes to no window at all (e.g. while switching workspaces),
+game mode waits 1.5 seconds for the game to get it back before it ends.
 .PP
 Only applications matching some rule are frozen; to freeze e.g. a chat
 client while gaming, give it a rule.
@@ -518,11 +524,12 @@ Game mode freezes everything with a rule, including voice chat.
 Don't give rules to applications that must keep running while you
 play, such as voice chat or music players.
 .IP \[bu] 2
-If Waysuspend is killed during game mode, the stopped processes are
-still resumed by the next instance, but the power profile set by
+If Waysuspend is killed during game mode, a
 .B game_power_profile
-stays changed until set back (e.g.
-.IR "powerprofilesctl set balanced" ).
+other than \fIperformance\fR or \fIpower-saver\fR (or any profile, with
+power-profiles-daemon older than 0.20) stays changed until set back,
+e.g. with
+.IR "powerprofilesctl set balanced" .
 .IP \[bu] 2
 Waysuspend won't work in remote X sessions.
 .IP \[bu] 2

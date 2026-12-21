@@ -10,11 +10,17 @@
   switching between games thaws nothing.
 * `game_power_profile = performance` switches power-profiles-daemon to the
   given profile while the game is focused and restores the previous one
-  afterwards.
+  afterwards. `performance` and `power-saver` use the daemon's
+  `HoldProfile`, which is released even if waysuspend is killed.
+* Focus going briefly to no window doesn't end game mode: it waits 1.5 s
+  for the game to get focus back, so nothing is thawed and refrozen.
 * `waysuspend --toggle-game-mode` (or `SIGUSR1`) turns game mode on or off
   for the focused window, for games without a rule; bind it to a hotkey.
 * `--list-windows` shows game rules as `Name (game)`.
 * Example configuration: a `[Steam games]` preset (`steam_app_`).
+* Fix: with UPower (or on KDE), the daemon woke up twice a second, from a
+  thread zbus started to connect to D-Bus. waysuspend now connects the
+  socket itself and is wake-up free again.
 
 ## 1.0.0 — first release
 

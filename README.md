@@ -144,9 +144,13 @@ game_power_profile = performance
 When you leave the game (focus another window or close it), the apps it
 froze are resumed — or, if their own rule would keep them suspended
 anyway (e.g. on battery), their normal timers start again. Alt-tabbing
-between two games thaws nothing. `game_power_profile` switches the power
-profile (as `powerprofilesctl set performance` would) and restores the
-previous one when game mode ends.
+between two games thaws nothing, and neither does focus briefly going to
+no window at all (workspace switches, a game recreating its fullscreen
+window): game mode waits 1.5 s before it ends. `game_power_profile`
+switches the power profile (as `powerprofilesctl set performance` would)
+and restores the previous one when game mode ends. `performance` and
+`power-saver` are *held* through power-profiles-daemon, which drops the
+hold by itself if waysuspend is killed, so the profile can't get stuck.
 
 Other ways to match games: `match_app_id_contains = gamescope` for
 games run through gamescope; Wine, Proton and Lutris games often have a
@@ -266,9 +270,8 @@ Use [game mode](#game-mode): add `game_mode = true` to a rule for your
 games (e.g. `match_app_id_contains = steam_app_`) and rules for the apps
 that load your GPU in the background (browser, Discord, Slack, IDE).
 While the game is focused they are frozen and use no GPU or CPU at all;
-`game_power_profile = performance` also raises the power profile. If
-waysuspend is killed during game mode, frozen apps are still resumed by
-the next run, but the power profile stays changed until you set it back.
+`game_power_profile = performance` also raises the power profile, and
+puts it back even if waysuspend is killed.
 
 **Which apps should I not suspend?**
 Music players, downloads, file sync, anything that must keep running in

@@ -4,6 +4,8 @@
 pub mod backend;
 pub mod config;
 pub mod core;
+#[cfg(feature = "dbus")]
+pub mod dbus;
 pub mod exec;
 pub mod power;
 pub mod proc;

@@ -13,6 +13,9 @@ use crate::window::{Registry, Window, WindowId};
 
 const DOWNCLOCK_SLICE: Duration = Duration::from_millis(100);
 const DOWNCLOCK_UPDATE: Duration = Duration::from_secs(10);
+/// How long focus may be on nothing (alt-tab, workspace switch, a game
+/// recreating its fullscreen surface) before game mode ends.
+const GAME_GRACE: Duration = Duration::from_millis(1500);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Phase {
@@ -65,6 +68,9 @@ pub struct Daemon {
     /// Power profile switched to for the current game, and the one to restore.
     profile_applied: Option<String>,
     profile_prev: Option<String>,
+    /// Focus left the game for no window: leave game mode at this instant
+    /// unless the game is focused again first.
+    game_leave_at: Option<Instant>,
 }
 
 /// What the main loop should do after an event.
@@ -91,6 +97,7 @@ impl Daemon {
             game_suppressed: None,
             profile_applied: None,
             profile_prev: None,
+            game_leave_at: None,
         }
     }
 
@@ -172,7 +179,7 @@ impl Daemon {
             return;
         }
         let active = self.registry.main_window(id).cloned();
-        let prev = self.registry.main_window(prev).cloned();
+        let mut prev = self.registry.main_window(prev).cloned();
         log::debug!(
             "Focus: {:#x} ({}) {} -> {:#x} ({}) {}",
             prev.as_ref().map_or(0, |w| w.id),
@@ -186,6 +193,22 @@ impl Daemon {
                 .unwrap_or("")
         );
         let game = active.as_ref().filter(|w| self.is_game(w)).cloned();
+        if self.game.is_some() && active.is_none() {
+            // Focus on nothing (or an unknown / non-main window) may be
+            // transient: keep everything frozen for a moment, and defer the
+            // game's own focus-loss handling too.
+            if self.game_leave_at.is_none() {
+                log::debug!("Game lost focus to no window; leaving game mode in {GAME_GRACE:?}");
+                self.game_leave_at = Some(Instant::now() + GAME_GRACE);
+            }
+            return;
+        }
+        if self.game_leave_at.take().is_some() && prev.is_none() {
+            // Focus went game -> nothing -> here: the game is the one that lost it
+            prev = self
+                .game
+                .and_then(|(g, _)| self.registry.main_window(g).cloned());
+        }
         if self.game.is_some() && game.is_none() {
             self.leave_game();
         }
@@ -213,11 +236,22 @@ impl Daemon {
     /// Bring game mode in line with the focused window, after a change other
     /// than focus (window properties, toggle, window closed).
     fn update_game(&mut self) {
-        let desired = self
+        let active = self
             .registry
             .main_window(self.registry.active_id())
-            .filter(|w| self.is_game(w))
             .cloned();
+        let desired = active.clone().filter(|w| self.is_game(w));
+        if self.game_leave_at.is_some() {
+            if active.is_none() {
+                return; // Still focused on nothing: let the grace period run
+            }
+            // The focused window became known (focus reported before the window)
+            self.game_leave_at = None;
+            if desired.is_none() {
+                self.finish_leaving_game();
+                return;
+            }
+        }
         match (self.game, desired) {
             (Some((g, _)), Some(w)) if g == w.id => {}
             (Some(_), None) => self.leave_game(),
@@ -235,6 +269,10 @@ impl Daemon {
                 self.game_suppressed = Some(g);
             }
             log::info!("Game mode toggled off");
+            if self.game_leave_at.take().is_some() {
+                self.finish_leaving_game();
+                return;
+            }
         } else {
             let Some(w) = self
                 .registry
@@ -331,7 +369,33 @@ impl Daemon {
 
     /// The game lost focus or closed: give held apps their normal treatment
     /// back (resumed, unless their rule would keep them suspended).
+    /// Leave game mode after focus went to nothing, then handle the game's
+    /// focus loss that was deferred (it's suspended per its own rule).
+    fn finish_leaving_game(&mut self) {
+        let old = self
+            .game
+            .and_then(|(g, _)| self.registry.main_window(g).cloned());
+        self.leave_game();
+        let active = self
+            .registry
+            .main_window(self.registry.active_id())
+            .cloned();
+        if let Some(w) = old {
+            if active
+                .as_ref()
+                .is_some_and(|a| self.same_process(Some(a), Some(&w)))
+            {
+                return;
+            }
+            if let Some(a) = &active {
+                self.resume_window(a);
+            }
+            self.suspend_window(&w);
+        }
+    }
+
     fn leave_game(&mut self) {
+        self.game_leave_at = None;
         if self.game.take().is_none() {
             return;
         }
@@ -709,6 +773,7 @@ impl Daemon {
         entries
             .chain(self.next_slice)
             .chain(self.next_downclock_update)
+            .chain(self.game_leave_at)
             .chain(state::flush_deadline())
             .min()
     }
@@ -738,6 +803,11 @@ impl Daemon {
         }
         if self.on_battery && self.next_downclock_update.is_some_and(|t| t <= now) {
             self.update_downclocked();
+        }
+        if self.game_leave_at.is_some_and(|t| t <= now) {
+            self.game_leave_at = None;
+            log::debug!("No window focused for {GAME_GRACE:?}");
+            self.finish_leaving_game();
         }
         state::flush_if_due();
     }
@@ -1143,5 +1213,122 @@ mod tests {
             Flow::Exit(3)
         ));
         assert!(matches!(d.handle(Event::Signal(15)), Flow::Exit(0)));
+    }
+
+    #[test]
+    fn game_focus_on_nothing_has_a_grace_period() {
+        let _g = state::tests::isolate();
+        let mut d = daemon(GAME_CONF);
+        let (b, o, g) = (
+            spawn("exec sleep 60"),
+            spawn("exec sleep 60"),
+            spawn("exec sleep 60"),
+        );
+        let (pb, po, pg) = (b.id() as i32, o.id() as i32, g.id() as i32);
+        std::thread::sleep(Duration::from_millis(50));
+        add(&mut d, 1, pb, "browser");
+        add(&mut d, 2, po, "other");
+        add(&mut d, 3, pg, "game");
+        d.handle(Event::Active(3));
+        d.tick();
+        assert_eq!(proc::tests::wait_state(pb, 'T', 500), Some('T'));
+
+        // Briefly nothing focused, then the game again: nothing is thawed
+        d.handle(Event::Active(0));
+        assert!(d.game_mode());
+        assert!(d.next_deadline().is_some());
+        assert!(stays(&mut d, pb, 'T', 500));
+        d.handle(Event::Active(3));
+        assert!(d.game_mode());
+        assert!(stays(&mut d, pb, 'T', 1500)); // Past the grace period
+        assert_eq!(st(pg), Some('S'));
+        // An unknown window id counts as nothing, and updates in between
+        // (other windows changing) don't end the grace period either
+        d.handle(Event::Active(99));
+        add(&mut d, 4, 0, "late");
+        assert!(d.game_mode());
+        assert_eq!(st(pb), Some('T'));
+        d.handle(Event::Active(3));
+        assert!(stays(&mut d, pb, 'T', 300));
+
+        // Nothing focused for longer than the grace period: game mode ends
+        d.handle(Event::Active(0));
+        assert!(stays(&mut d, pb, 'T', 1300));
+        run_for(&mut d, 400);
+        assert!(!d.game_mode());
+        assert_eq!(proc::tests::wait_state(pb, 'S', 300), Some('S'));
+        assert_eq!(st(pg), Some('S')); // On AC, the game isn't suspended itself
+
+        // A real other window: game mode ends at once
+        d.handle(Event::Active(3));
+        d.tick();
+        assert_eq!(proc::tests::wait_state(pb, 'T', 500), Some('T'));
+        d.handle(Event::Active(2));
+        assert!(!d.game_mode());
+        assert_eq!(proc::tests::wait_state(pb, 'S', 300), Some('S'));
+
+        // Nothing, then another window that appears late (focus reported
+        // before the window): game mode ends once it's known
+        d.handle(Event::Active(3));
+        d.tick();
+        assert_eq!(proc::tests::wait_state(pb, 'T', 500), Some('T'));
+        d.handle(Event::Active(5));
+        assert!(d.game_mode());
+        add(&mut d, 5, po, "other");
+        assert!(!d.game_mode());
+        assert_eq!(proc::tests::wait_state(pb, 'S', 300), Some('S'));
+
+        d.shutdown();
+        for c in [b, o, g] {
+            reap(c);
+        }
+    }
+
+    #[test]
+    fn game_grace_then_other_window_and_on_battery() {
+        let _g = state::tests::isolate();
+        let mut d = daemon(
+            "[Default]\nsuspend_delay = 1\nresume_every = 0\n\
+             [Browser]\nmatch_app_id_contains = browser\n\
+             [Game]\nmatch_app_id_contains = game\ngame_mode = true\n",
+        );
+        d.handle(Event::Power(true));
+        let (b, g) = (spawn("exec sleep 60"), spawn("exec sleep 60"));
+        let (pb, pg) = (b.id() as i32, g.id() as i32);
+        std::thread::sleep(Duration::from_millis(50));
+        add(&mut d, 1, pb, "browser");
+        add(&mut d, 3, pg, "game");
+        d.handle(Event::Active(3));
+        d.tick();
+        assert_eq!(proc::tests::wait_state(pb, 'T', 500), Some('T'));
+
+        // During the grace period the game itself isn't queued, even with
+        // a suspend_delay shorter than the grace period
+        d.handle(Event::Active(0));
+        assert!(stays(&mut d, pg, 'S', 1200));
+        // Then the browser is focused: it runs, and the game, which lost
+        // focus, is suspended per its rule (on battery)
+        d.handle(Event::Active(1));
+        assert!(!d.game_mode());
+        assert_eq!(proc::tests::wait_state(pb, 'S', 300), Some('S'));
+        run_for(&mut d, 1200);
+        assert_eq!(st(pg), Some('T'));
+
+        // The game's window replaced by a new one (fullscreen toggle):
+        // game -> game, nothing thawed
+        d.handle(Event::Active(3));
+        d.tick();
+        assert_eq!(proc::tests::wait_state(pb, 'T', 500), Some('T'));
+        assert_eq!(st(pg), Some('S'));
+        add(&mut d, 4, pg, "game");
+        d.handle(Event::Active(4));
+        d.handle(Event::Remove(3));
+        assert!(d.game_mode());
+        assert!(stays(&mut d, pb, 'T', 300));
+        assert_eq!(st(pg), Some('S'));
+
+        d.shutdown();
+        reap(b);
+        reap(g);
     }
 }
