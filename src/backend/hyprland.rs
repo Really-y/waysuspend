@@ -58,6 +58,9 @@ fn window_of(client: &Value) -> Option<Window> {
 struct Sync {
     dir: PathBuf,
     known: HashSet<WindowId>,
+    /// Hyprland sends both windowtitle and windowtitlev2 (>= 0.38); once v2
+    /// has been seen, the legacy event needn't trigger a full re-query.
+    title_v2: bool,
 }
 
 impl Sync {
@@ -99,11 +102,12 @@ impl Sync {
                 let _ = tx.send(Event::Remove(id));
             }
             "windowtitlev2" => {
+                self.title_v2 = true;
                 if let Some((addr, title)) = data.split_once(',') {
                     let _ = tx.send(Event::Title(parse_address(addr), title.to_owned()));
                 }
             }
-            "windowtitle" => {
+            "windowtitle" if !self.title_v2 => {
                 let _ = self.refresh(tx);
             }
             _ => {}
@@ -122,6 +126,7 @@ fn start(tx: Tx, _probe: bool) -> Result<Box<dyn Backend>, String> {
     let mut sync = Sync {
         dir: dir.clone(),
         known: HashSet::new(),
+        title_v2: false,
     };
     sync.refresh(&tx)?;
     let active = request(&dir, "j/activewindow")

@@ -8,6 +8,8 @@ Requisite=graphical-session.target
 [Service]
 Type=exec
 ExecStart=@BINDIR@/waysuspend
+# Re-read ~/.config/waysuspend.conf: systemctl --user reload waysuspend
+ExecReload=/bin/kill -HUP $MAINPID
 # Belt and braces: never leave applications frozen, however we exited
 ExecStopPost=@BINDIR@/waysuspend --resume-all
 Restart=on-failure

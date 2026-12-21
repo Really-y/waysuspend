@@ -58,6 +58,7 @@ struct Opts {
     config: Option<PathBuf>,
     list_windows: bool,
     list_backends: bool,
+    check_config: bool,
     resume_all: bool,
     dry_run: bool,
     verbose: bool,
@@ -78,6 +79,7 @@ Options:
   -l, --list-windows       Print windows (PID, app_id/WM_CLASS, title) and matching
                            rules, then exit
   --list-backends          Print compiled-in backends and whether they're detected
+  --check-config           Validate the configuration file, then exit
   --resume-all             Resume (SIGCONT) processes left stopped by a crashed
                            instance, then exit
   -n, --dry-run            Log what would be done without sending signals or
@@ -98,6 +100,8 @@ To debug new configuration before it is put into use (recommended):
 To run it as a service, use the provided systemd user unit:
 
     systemctl --user enable --now waysuspend.service
+
+Send SIGHUP (systemctl --user reload waysuspend) to re-read the configuration.
 
 Read waysuspend(1) manual for more information.
 ";
@@ -124,6 +128,7 @@ fn parse_args() -> Result<Opts, String> {
             "-c" | "--config" => o.config = Some(PathBuf::from(value(&flag)?)),
             "-l" | "--list-windows" => o.list_windows = true,
             "--list-backends" => o.list_backends = true,
+            "--check-config" => o.check_config = true,
             "--resume-all" => o.resume_all = true,
             "-n" | "--dry-run" => o.dry_run = true,
             "-v" | "--verbose" => o.verbose = true,
@@ -227,6 +232,9 @@ fn main() {
         }
         return;
     }
+    if opts.check_config {
+        std::process::exit(check_config(&opts));
+    }
     proc::DRY_RUN.store(opts.dry_run, std::sync::atomic::Ordering::Relaxed);
     if opts.resume_all {
         println!("Resumed {} process(es).", state::recover());
@@ -235,10 +243,9 @@ fn main() {
     std::process::exit(run(opts));
 }
 
-fn run(opts: Opts) -> i32 {
-    let path = opts.config.clone().unwrap_or_else(config::default_path);
-    let rules = match config::load(&path) {
-        Ok(r) => r,
+fn load_config(path: &std::path::Path) -> Option<config::Rules> {
+    match config::load(path) {
+        Ok(r) => Some(r),
         Err(errors) => {
             for e in &errors {
                 log::warn!("{e}");
@@ -247,11 +254,38 @@ fn run(opts: Opts) -> i32 {
                 "Errors encountered while parsing config '{}'.",
                 path.display()
             );
-            if !opts.list_windows {
-                return 1;
-            }
-            config::Rules(Vec::new())
+            None
         }
+    }
+}
+
+fn check_config(opts: &Opts) -> i32 {
+    let path = opts.config.clone().unwrap_or_else(config::default_path);
+    match load_config(&path) {
+        Some(rules) => {
+            println!(
+                "{}: OK, {} rule(s): {}",
+                path.display(),
+                rules.0.len(),
+                rules
+                    .0
+                    .iter()
+                    .map(|r| r.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            0
+        }
+        None => 1,
+    }
+}
+
+fn run(opts: Opts) -> i32 {
+    let path = opts.config.clone().unwrap_or_else(config::default_path);
+    let rules = match load_config(&path) {
+        Some(r) => r,
+        None if opts.list_windows => config::Rules(Vec::new()),
+        None => return 1,
     };
 
     if !opts.list_windows {
@@ -335,11 +369,14 @@ fn run(opts: Opts) -> i32 {
             .map(|t| t.saturating_duration_since(Instant::now()))
             .unwrap_or(Duration::from_secs(3600));
         match rx.recv_timeout(timeout) {
-            Ok(ev) => {
-                if let core::Flow::Exit(code) = d.handle(ev) {
-                    break code;
-                }
-            }
+            Ok(ev) => match d.handle(ev) {
+                core::Flow::Continue => {}
+                core::Flow::Reload => match load_config(&path) {
+                    Some(rules) => d.reload(rules),
+                    None => log::warn!("Keeping the current configuration."),
+                },
+                core::Flow::Exit(code) => break code,
+            },
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break EXIT_BACKEND_LOST,
         }

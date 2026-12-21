@@ -136,6 +136,10 @@ driver doesn't provide it.
 .B \-\-list\-backends
 Print the compiled-in backends and which ones are detected, then exit.
 .TP
+.B \-\-check\-config
+Validate the configuration file, print the rules it defines, then exit
+with status 0, or print the errors and exit with status 1.
+.TP
 .BR \-n ", " \-\-dry\-run
 Log what would be done without sending signals or running scripts.
 .TP
@@ -155,10 +159,22 @@ Print version and exit.
 .TP
 .BR \-h ", " \-\-help
 Print short help and exit.
+.SH SIGNALS
+.TP
+.BR SIGTERM ", " SIGINT
+Resume all processes and exit.
+.TP
+.B SIGHUP
+Re-read the configuration file. Everything stopped under the old rules
+is resumed; unfocused windows matching the new rules are suspended after
+their \fBsuspend_delay\fR. If the new file has errors, they are logged
+and the current configuration stays in force.
+The systemd unit sends it on
+\fIsystemctl --user reload waysuspend\fR.
 .SH EXIT STATUS
 .TP
 .B 0
-Terminated by SIGTERM, SIGINT or SIGHUP; all processes resumed.
+Terminated by SIGTERM or SIGINT; all processes resumed.
 .TP
 .B 1
 Configuration error, no usable backend, or another instance is running.

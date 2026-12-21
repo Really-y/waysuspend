@@ -109,8 +109,9 @@ class Daemon:
         cmd = [BIN(), "-v", "-c", self.conf]
         if self.backend:
             cmd += ["-b", self.backend]
-        self.proc = subprocess.Popen(cmd, env=self.env, stdout=open(self.log, "w"),
-                                     stderr=subprocess.STDOUT)
+        with open(self.log, "w") as log:
+            self.proc = subprocess.Popen(cmd, env=self.env, stdout=log,
+                                         stderr=subprocess.STDOUT)
         ok = wait_for(lambda: "Using backend" in self.output() or self.proc.poll() is not None, 20)
         if self.proc.poll() is not None:
             raise AssertionError("daemon exited early:\n" + self.output())
@@ -600,6 +601,41 @@ class TestMisc(unittest.TestCase):
             self.assertIn("already running", r.stderr)
             self.assertEqual(d1.stop(), 0)
             comp.stop()
+
+
+    def test_reload_on_sighup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            comp = MockNiri(tmp)
+            comp.start()
+            try:
+                victim = comp.open_window("xsusvictim", "Victim", busy=True)
+                comp.open_window("other", "Other")    # Victim unfocused
+                d = Daemon(comp.env, tmp, "niri")
+                with open(d.conf, "w") as f:
+                    f.write(CONFIG.replace("xsusvictim", "nomatch"))
+                d.start()
+                time.sleep(1.5)
+                self.assertNotEqual(it_state(victim.pid), "T", "suspended without a rule")
+
+                # New rules apply to windows that are already unfocused
+                with open(d.conf, "w") as f:
+                    f.write(CONFIG)
+                d.proc.send_signal(signal.SIGHUP)
+                self.assertTrue(wait_for(lambda: it_state(victim.pid) == "T", 5),
+                                "not suspended after reload\n" + d.output()[-1500:])
+
+                # A broken configuration is rejected; the old one stays in force
+                with open(d.conf, "w") as f:
+                    f.write("[Broken]\nsuspend_delay = soon\n")
+                d.proc.send_signal(signal.SIGHUP)
+                self.assertTrue(wait_for(lambda: "Keeping the current" in d.output(), 5))
+                self.assertIsNone(d.proc.poll())
+                self.assertEqual(it_state(victim.pid), "T")
+
+                self.assertEqual(d.stop(), 0)
+                self.assertNotEqual(it_state(victim.pid), "T", "left frozen on exit")
+            finally:
+                comp.stop()
 
 
 class TestUPower(unittest.TestCase):

@@ -114,6 +114,13 @@ resume_every = 10
 resume_for = 2
 ```
 
+After editing the file, check it and apply it without restarting:
+
+```bash
+waysuspend --check-config
+systemctl --user reload waysuspend   # or: pkill -HUP -x waysuspend
+```
+
 Other keys: `match_wm_name_contains` (window title), `match_wm_class_contains`,
 `match_wm_class_group_contains`, `exec_suspend` / `exec_resume` (shell
 scripts, e.g. to pause a VirtualBox VM), `send_signals`,

@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+* **Fix:** a process is never stopped while it owns the focused window.
+  Previously, moving focus between two windows of the same process where
+  only one matches a rule (e.g. `match_wm_name_contains`) froze the app
+  you had just switched to; focusing any window of a stopped process now
+  resumes it.
+* **Fix:** switching to AC power now also resumes `only_on_battery`
+  processes whose window is gone (e.g. minimized to the system tray).
+* **Fix:** entries of exited processes are dropped when their window
+  closes, so a recycled PID is no longer mistaken for an already suspended
+  process, and script-only entries of closed windows no longer linger.
+* `SIGHUP` reloads the configuration instead of exiting (an invalid file
+  is rejected and the current rules kept); the systemd unit gains
+  `ExecReload`, so `systemctl --user reload waysuspend` works.
+* New `--check-config` option validates the configuration file.
+* Hyprland: the legacy `windowtitle` event no longer triggers a full
+  `j/clients` query once `windowtitlev2` events are seen.
+
 ## 1.0.0 — first release
 
 waysuspend freezes unfocused applications on Wayland and X11 to save

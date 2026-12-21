@@ -58,6 +58,8 @@ pub struct Daemon {
 /// What the main loop should do after an event.
 pub enum Flow {
     Continue,
+    /// Re-read the configuration (SIGHUP).
+    Reload,
     Exit(i32),
 }
 
@@ -94,8 +96,10 @@ impl Daemon {
             }
             Event::Remove(id) => {
                 // Entries keyed by PID may outlive their window (minimized to
-                // tray); liveness is checked via pidfd when they're due.
+                // tray), but not their process; script-only entries are keyed
+                // by the window and can't be refocused once it's gone.
                 self.registry.remove(id);
+                self.prune_entries(id);
             }
             Event::Active(id) => self.set_active(id),
             Event::Power(on_battery) => self.power_changed(on_battery),
@@ -104,6 +108,10 @@ impl Daemon {
                     "Backend '{backend}' lost: {reason}. Resuming all processes and exiting."
                 );
                 return Flow::Exit(crate::EXIT_BACKEND_LOST);
+            }
+            Event::Signal(libc::SIGHUP) => {
+                log::debug!("Caught SIGHUP; reloading configuration");
+                return Flow::Reload;
             }
             Event::Signal(sig) => {
                 log::debug!("Caught signal {sig}");
@@ -171,25 +179,65 @@ impl Daemon {
         })
     }
 
+    /// PID of the focused window (whatever its type), if known.
+    fn active_pid(&self) -> Option<i32> {
+        self.registry
+            .get(self.registry.active_id())
+            .map(|w| w.pid)
+            .filter(|&p| p > 0)
+    }
+
+    /// Entries that resuming `w` must release: those of its window, and every
+    /// signalling entry of its process, whichever rule queued it. A process
+    /// may own windows matched by different rules (or by none, e.g. a title
+    /// rule): focusing any of them must never leave the process stopped.
+    fn entries_of(&self, w: &Window) -> Vec<u64> {
+        self.entries
+            .iter()
+            .filter(|(_, e)| {
+                e.wid == w.id || (w.pid > 0 && e.pid == w.pid && self.rules.0[e.rule].send_signals)
+            })
+            .map(|(&k, _)| k)
+            .collect()
+    }
+
     fn resume_window(&mut self, w: &Window) {
-        let Some(rule) = self.rule_of(w) else { return };
-        if let Some(k) = self.find_entry(w, rule, true) {
-            log::debug!(
-                "Removing window {:#x} ({}) from suspension queue: {}",
-                w.id,
-                w.pid,
-                w.title.as_deref().unwrap_or("")
-            );
-            self.entries.remove(&k);
-        } else if let Some(k) = self.find_entry(w, rule, false) {
-            log::debug!(
-                "Resuming window {:#x} ({}): {}",
-                w.id,
-                w.pid,
-                w.title.as_deref().unwrap_or("")
-            );
-            self.continue_entry(k);
+        for k in self.entries_of(w) {
+            if matches!(self.entries[&k].phase, Phase::Queued(_)) {
+                log::debug!(
+                    "Removing window {:#x} ({}) from suspension queue: {}",
+                    w.id,
+                    w.pid,
+                    w.title.as_deref().unwrap_or("")
+                );
+                self.entries.remove(&k);
+            } else {
+                log::debug!(
+                    "Resuming window {:#x} ({}): {}",
+                    w.id,
+                    w.pid,
+                    w.title.as_deref().unwrap_or("")
+                );
+                self.continue_entry(k);
+            }
         }
+    }
+
+    /// Drop entries whose process exited (so a recycled PID isn't mistaken for
+    /// an already suspended one) and script-only entries of a closed window.
+    fn prune_entries(&mut self, removed: WindowId) {
+        self.entries.retain(|_, e| {
+            let by_pid = self.rules.0[e.rule].send_signals;
+            let keep = if by_pid {
+                e.proc.alive()
+            } else {
+                e.wid != removed
+            };
+            if !keep {
+                log::debug!("Forgetting window {:#x} ({}): gone", e.wid, e.pid);
+            }
+            keep
+        });
     }
 
     fn enqueue(&mut self, w: &Window, rule: usize, delay: u16) {
@@ -217,6 +265,14 @@ impl Daemon {
                 "Window {:#x} ({}) has no known PID; not suspending",
                 w.id,
                 w.title.as_deref().unwrap_or("")
+            );
+            return;
+        }
+        if r.send_signals && self.active_pid() == Some(w.pid) {
+            log::debug!(
+                "Window {:#x} ({}): its process owns the focused window; not suspending",
+                w.id,
+                w.pid
             );
             return;
         }
@@ -248,6 +304,12 @@ impl Daemon {
     fn stop_entry(&mut self, k: u64) {
         let e = &self.entries[&k];
         let r = &self.rules.0[e.rule];
+        if r.send_signals && self.active_pid() == Some(e.pid) {
+            // Focus moved to another window of the same process meanwhile
+            log::debug!("Process {} owns the focused window; not stopping", e.pid);
+            self.entries.remove(&k);
+            return;
+        }
         if let Some(script) = &r.exec_suspend {
             if exec::run(script, &self.script_env(e)) != 0 {
                 log::debug!("Subprocess failed; not stopping the process.");
@@ -350,17 +412,31 @@ impl Daemon {
                 continue;
             }
             let r = &self.rules.0[rule];
-            if on_battery && r.auto_on_battery {
-                if self.find_entry(w, rule, true).is_none()
-                    && self.find_entry(w, rule, false).is_none()
-                {
-                    let delay = r.resume_for;
-                    self.enqueue(w, rule, delay);
+            if on_battery
+                && r.auto_on_battery
+                && self.find_entry(w, rule, true).is_none()
+                && self.find_entry(w, rule, false).is_none()
+            {
+                let delay = r.resume_for;
+                self.enqueue(w, rule, delay);
+            }
+        }
+        if !on_battery {
+            // Resume whatever is only suspended on battery, including processes
+            // whose window is gone (minimized to tray). Windows that want to be
+            // suspended also when on AC (e.g. VirtualBox) stay as they are.
+            let keys: Vec<u64> = self
+                .entries
+                .iter()
+                .filter(|(_, e)| self.rules.0[e.rule].only_on_battery)
+                .map(|(&k, _)| k)
+                .collect();
+            for k in keys {
+                if matches!(self.entries[&k].phase, Phase::Queued(_)) {
+                    self.entries.remove(&k);
+                } else {
+                    self.continue_entry(k);
                 }
-            } else if !on_battery && r.only_on_battery {
-                // On AC, don't auto-resume windows that want to be suspended
-                // also when on AC, e.g. VirtualBox
-                self.resume_window(w);
             }
         }
 
@@ -494,6 +570,33 @@ impl Daemon {
             self.update_downclocked();
         }
         state::flush_if_due();
+    }
+
+    /// Switch to new rules: resume everything stopped under the old ones, then
+    /// queue the currently unfocused windows the new rules match.
+    pub fn reload(&mut self, rules: Rules) {
+        self.shutdown();
+        self.rules = rules;
+        log::info!("Configuration reloaded: {} rule(s)", self.rules.0.len());
+        let active = self
+            .registry
+            .main_window(self.registry.active_id())
+            .cloned();
+        let windows: Vec<Window> = self
+            .registry
+            .iter()
+            .filter(|w| self.registry.main_window(w.id).map(|m| m.id) == Some(w.id))
+            .cloned()
+            .collect();
+        for w in &windows {
+            if !self.same_process(Some(w), active.as_ref()) {
+                self.suspend_window(w);
+            }
+        }
+        if self.on_battery && self.rules.any_downclocks() {
+            self.next_slice = Some(Instant::now() + DOWNCLOCK_SLICE);
+            self.update_downclocked();
+        }
     }
 
     /// Resume everything we stopped.
@@ -719,5 +822,133 @@ mod tests {
             Flow::Exit(3)
         ));
         assert!(matches!(d.handle(Event::Signal(15)), Flow::Exit(0)));
+        assert!(matches!(
+            d.handle(Event::Signal(libc::SIGHUP)),
+            Flow::Reload
+        ));
+    }
+
+    #[test]
+    fn focused_process_is_never_stopped() {
+        let _g = state::tests::isolate();
+        // A title rule matches only one of the process's two windows
+        let mut d = daemon(
+            "[Default]\nsuspend_delay = 1\nresume_every = 0\nonly_on_battery = false\n\
+             [Tube]\nmatch_wm_name_contains = YouTube\n",
+        );
+        let (v, o) = (spawn("exec sleep 60"), spawn("exec sleep 60"));
+        let (vp, op) = (v.id() as i32, o.id() as i32);
+        std::thread::sleep(Duration::from_millis(50));
+        let win = |id, pid, title| Window::wayland(id, pid, Some("firefox"), Some(title));
+        d.handle(Event::Upsert(win(1, vp, "YouTube - Firefox")));
+        d.handle(Event::Upsert(win(2, vp, "Docs - Firefox")));
+        d.handle(Event::Upsert(win(3, op, "Other")));
+
+        // Switching to the process's other window must not stop it
+        d.handle(Event::Active(1));
+        d.handle(Event::Active(2));
+        run_for(&mut d, 1300);
+        assert_eq!(st(vp), Some('S'));
+        assert_eq!(d.counts(), (0, 0));
+
+        // Queued, then focus lands on the unmatched window before the delay
+        d.handle(Event::Active(1));
+        d.handle(Event::Active(3));
+        d.handle(Event::Active(2));
+        run_for(&mut d, 1300);
+        assert_eq!(st(vp), Some('S'));
+
+        // Suspended via the matched window; focusing the unmatched one resumes
+        d.handle(Event::Active(1));
+        d.handle(Event::Active(3));
+        run_for(&mut d, 1300);
+        assert_eq!(st(vp), Some('T'));
+        d.handle(Event::Active(2));
+        assert_eq!(proc::tests::wait_state(vp, 'S', 500), Some('S'));
+        assert_eq!(d.counts(), (0, 0));
+        d.shutdown();
+        reap(v);
+        reap(o);
+    }
+
+    #[test]
+    fn ac_resumes_process_without_window() {
+        let _g = state::tests::isolate();
+        let mut d = daemon(
+            "[Default]\nsuspend_delay = 1\nresume_every = 0\nauto_suspend_on_battery = false\n\
+             [Victim]\nmatch_app_id_contains = victim\n",
+        );
+        let (v, o) = (spawn("exec sleep 60"), spawn("exec sleep 60"));
+        let (vp, op) = (v.id() as i32, o.id() as i32);
+        std::thread::sleep(Duration::from_millis(50));
+        d.handle(Event::Power(true));
+        d.handle(Event::Upsert(Window::wayland(1, vp, Some("victim"), None)));
+        d.handle(Event::Upsert(Window::wayland(2, op, Some("other"), None)));
+        d.handle(Event::Active(1));
+        d.handle(Event::Active(2));
+        run_for(&mut d, 1300);
+        assert_eq!(st(vp), Some('T'));
+        // Minimized to tray: the window goes, the (stopped) process stays
+        d.handle(Event::Remove(1));
+        assert_eq!(d.counts(), (0, 1));
+        d.handle(Event::Power(false));
+        assert_eq!(proc::tests::wait_state(vp, 'S', 500), Some('S'));
+        assert_eq!(d.counts(), (0, 0));
+        d.shutdown();
+        reap(v);
+        reap(o);
+    }
+
+    #[test]
+    fn exited_processes_are_forgotten() {
+        let _g = state::tests::isolate();
+        let mut d = daemon(
+            "[Default]\nsuspend_delay = 1\nresume_every = 0\nonly_on_battery = false\n\
+             [Victim]\nmatch_app_id_contains = victim\n",
+        );
+        let v = spawn("exec sleep 60");
+        let vp = v.id() as i32;
+        std::thread::sleep(Duration::from_millis(50));
+        d.handle(Event::Upsert(Window::wayland(1, vp, Some("victim"), None)));
+        d.handle(Event::Upsert(Window::wayland(2, 0, Some("other"), None)));
+        d.handle(Event::Active(1));
+        d.handle(Event::Active(2));
+        run_for(&mut d, 1300);
+        assert_eq!(d.counts(), (0, 1));
+        reap(v);
+        d.handle(Event::Remove(1));
+        assert_eq!(d.counts(), (0, 0));
+    }
+
+    #[test]
+    fn reload_applies_new_rules() {
+        let _g = state::tests::isolate();
+        let conf = |app: &str| {
+            format!(
+                "[Default]\nsuspend_delay = 1\nresume_every = 0\nonly_on_battery = false\n\
+                 [R]\nmatch_app_id_contains = {app}\n"
+            )
+        };
+        let mut d = daemon(&conf("alpha"));
+        let (a, b) = (spawn("exec sleep 60"), spawn("exec sleep 60"));
+        let (ap, bp) = (a.id() as i32, b.id() as i32);
+        std::thread::sleep(Duration::from_millis(50));
+        d.handle(Event::Upsert(Window::wayland(1, ap, Some("alpha"), None)));
+        d.handle(Event::Upsert(Window::wayland(2, bp, Some("beta"), None)));
+        d.handle(Event::Upsert(Window::wayland(3, 0, Some("term"), None)));
+        d.handle(Event::Active(1));
+        d.handle(Event::Active(3));
+        run_for(&mut d, 1300);
+        assert_eq!((st(ap), st(bp)), (Some('T'), Some('S')));
+
+        let (rules, errs) = parse_str(&conf("beta"));
+        assert!(errs.is_empty());
+        d.reload(rules);
+        assert_eq!(proc::tests::wait_state(ap, 'S', 500), Some('S'));
+        run_for(&mut d, 1300);
+        assert_eq!((st(ap), st(bp)), (Some('S'), Some('T')));
+        d.shutdown();
+        reap(a);
+        reap(b);
     }
 }
