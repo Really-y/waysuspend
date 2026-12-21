@@ -59,6 +59,7 @@ struct Opts {
     list_windows: bool,
     list_backends: bool,
     resume_all: bool,
+    toggle_game_mode: bool,
     dry_run: bool,
     verbose: bool,
     startup_timeout: u64,
@@ -80,6 +81,8 @@ Options:
   --list-backends          Print compiled-in backends and whether they're detected
   --resume-all             Resume (SIGCONT) processes left stopped by a crashed
                            instance, then exit
+  -g, --toggle-game-mode   Toggle game mode for the focused window in the running
+                           instance (same as sending it SIGUSR1), then exit
   -n, --dry-run            Log what would be done without sending signals or
                            running scripts
   --startup-timeout=SEC    Keep retrying to connect to the compositor for this many
@@ -91,6 +94,13 @@ Options:
 Supported sessions: sway, Hyprland, niri, KDE Plasma (KWin), other
 wlroots-based Wayland compositors (labwc, river, wayfire, ...), and X11.
 Use --list-windows to find app_id / WM_CLASS values for matching rules.
+
+Game mode: while a window matching a rule with `game_mode = true` (or one
+made a game with --toggle-game-mode) is focused, every other managed app is
+frozen at once, on AC too, without periodic wake-ups, so the game gets all
+the CPU and GPU; `game_power_profile = performance` also switches the power
+profile meanwhile. Bind --toggle-game-mode to a hotkey for any other app.
+
 To debug new configuration before it is put into use (recommended):
 
     waysuspend --verbose --dry-run
@@ -125,6 +135,7 @@ fn parse_args() -> Result<Opts, String> {
             "-l" | "--list-windows" => o.list_windows = true,
             "--list-backends" => o.list_backends = true,
             "--resume-all" => o.resume_all = true,
+            "-g" | "--toggle-game-mode" => o.toggle_game_mode = true,
             "-n" | "--dry-run" => o.dry_run = true,
             "-v" | "--verbose" => o.verbose = true,
             "--startup-timeout" => {
@@ -168,9 +179,14 @@ fn print_windows(d: &core::Daemon, backend: &str) {
             "-".into()
         };
         let gpu = u.gpu.map_or("n/a".to_owned(), |g| format!("{g:.1}"));
-        let rule = d
-            .rule_of(w)
-            .map_or("-".to_owned(), |r| d.rules.0[r].name.clone());
+        let rule = d.rule_of(w).map_or("-".to_owned(), |r| {
+            let r = &d.rules.0[r];
+            if r.game_mode {
+                format!("{} (game)", r.name)
+            } else {
+                r.name.clone()
+            }
+        });
         let pid = if w.pid != 0 {
             format!("{}{}", w.pid, if w.pid_guessed { "?" } else { "" })
         } else {
@@ -232,7 +248,27 @@ fn main() {
         println!("Resumed {} process(es).", state::recover());
         return;
     }
+    if opts.toggle_game_mode {
+        std::process::exit(toggle_game_mode());
+    }
     std::process::exit(run(opts));
+}
+
+/// Ask the running instance to toggle game mode for the focused window.
+fn toggle_game_mode() -> i32 {
+    let Some(pid) = state::running_pid() else {
+        eprintln!("No waysuspend instance is running for this session.");
+        return 1;
+    };
+    if unsafe { libc::kill(pid, libc::SIGUSR1) } != 0 {
+        eprintln!(
+            "Cannot signal waysuspend (PID {pid}): {}",
+            std::io::Error::last_os_error()
+        );
+        return 1;
+    }
+    println!("Toggled game mode for the focused window (waysuspend PID {pid}).");
+    0
 }
 
 fn run(opts: Opts) -> i32 {
@@ -268,6 +304,13 @@ fn run(opts: Opts) -> i32 {
             state::emergency_resume();
         }));
     }
+
+    // SIGUSR1 toggles game mode. Registered now, so that a
+    // --toggle-game-mode sent while we wait for the compositor doesn't kill
+    // us (its default action); handled once running.
+    let signals = (!opts.list_windows)
+        .then(|| signal_hook::iterator::Signals::new([libc::SIGUSR1]).ok())
+        .flatten();
 
     let (tx, rx) = mpsc::channel::<Event>();
 
@@ -313,16 +356,21 @@ fn run(opts: Opts) -> i32 {
         return 0;
     }
 
-    // Graceful exit (resuming everything) on these signals
-    if let Ok(mut signals) =
-        signal_hook::iterator::Signals::new([libc::SIGINT, libc::SIGTERM, libc::SIGHUP])
-    {
+    // Graceful exit (resuming everything) on SIGINT/TERM/HUP
+    if let Some(mut signals) = signals {
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            let _ = signals.add_signal(sig);
+        }
         let tx = tx.clone();
         let _ = std::thread::Builder::new()
             .name("signals".into())
             .spawn(move || {
                 for sig in signals.forever() {
-                    let _ = tx.send(Event::Signal(sig));
+                    let _ = tx.send(if sig == libc::SIGUSR1 {
+                        Event::GameToggle
+                    } else {
+                        Event::Signal(sig)
+                    });
                 }
             });
     }

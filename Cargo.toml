@@ -1,6 +1,6 @@
 [package]
 name = "waysuspend"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Freeze unfocused apps on Wayland (sway, KDE, Hyprland, niri, labwc) and X11 to save battery and CPU: an xsuspender alternative for Wayland"
@@ -48,5 +48,7 @@ strip = true
 name = "wl_victim"
 [[example]]
 name = "mock_upower"
+[[example]]
+name = "mock_power_profiles"
 [[example]]
 name = "bench_subtree"

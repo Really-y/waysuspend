@@ -7,6 +7,7 @@ pub mod core;
 pub mod exec;
 pub mod power;
 pub mod proc;
+pub mod profile;
 pub mod state;
 pub mod usage;
 pub mod window;

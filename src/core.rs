@@ -7,6 +7,7 @@ use crate::backend::Event;
 use crate::config::Rules;
 use crate::exec::{self, ScriptEnv};
 use crate::proc::{self, Proc};
+use crate::profile;
 use crate::state;
 use crate::window::{Registry, Window, WindowId};
 
@@ -31,6 +32,8 @@ struct Entry {
     pid: i32,
     proc: Proc,
     phase: Phase,
+    /// Frozen (or kept frozen without wake-ups) by game mode.
+    game_held: bool,
 }
 
 struct Downclocked {
@@ -53,6 +56,15 @@ pub struct Daemon {
     slice_counter: u32,
     next_slice: Option<Instant>,
     next_downclock_update: Option<Instant>,
+    /// Game mode: the focused game's main window and its PID, while active.
+    game: Option<(WindowId, i32)>,
+    /// Window made a game by the manual toggle (SIGUSR1).
+    game_pin: Option<WindowId>,
+    /// Game (by rule) for which game mode was toggled off manually.
+    game_suppressed: Option<WindowId>,
+    /// Power profile switched to for the current game, and the one to restore.
+    profile_applied: Option<String>,
+    profile_prev: Option<String>,
 }
 
 /// What the main loop should do after an event.
@@ -74,7 +86,17 @@ impl Daemon {
             slice_counter: 0,
             next_slice: None,
             next_downclock_update: None,
+            game: None,
+            game_pin: None,
+            game_suppressed: None,
+            profile_applied: None,
+            profile_prev: None,
         }
+    }
+
+    /// Is game mode active?
+    pub fn game_mode(&self) -> bool {
+        self.game.is_some()
     }
 
     pub fn rule_of(&self, w: &Window) -> Option<usize> {
@@ -83,21 +105,37 @@ impl Daemon {
 
     pub fn handle(&mut self, event: Event) -> Flow {
         match event {
-            Event::Upsert(w) => self.registry.put(w),
+            Event::Upsert(w) => {
+                self.registry.put(w);
+                // app_id / title may decide whether the focused window is a game
+                self.update_game();
+            }
             Event::Title(id, title) => {
                 if let Some(w) = self.registry.get(id).cloned() {
                     self.registry.put(Window {
                         title: Some(title),
                         ..w
                     });
+                    self.update_game();
                 }
             }
             Event::Remove(id) => {
                 // Entries keyed by PID may outlive their window (minimized to
                 // tray); liveness is checked via pidfd when they're due.
                 self.registry.remove(id);
+                if self.game_pin == Some(id) {
+                    self.game_pin = None;
+                }
+                if self.game_suppressed == Some(id) {
+                    self.game_suppressed = None;
+                }
+                if self.game.is_some_and(|(g, _)| g == id) {
+                    log::debug!("Game window {id:#x} closed");
+                    self.leave_game();
+                }
             }
             Event::Active(id) => self.set_active(id),
+            Event::GameToggle => self.toggle_game(),
             Event::Power(on_battery) => self.power_changed(on_battery),
             Event::Lost(backend, reason) => {
                 log::warn!(
@@ -147,14 +185,215 @@ impl Daemon {
                 .and_then(|w| w.title.as_deref())
                 .unwrap_or("")
         );
-        if self.same_process(active.as_ref(), prev.as_ref()) {
+        let game = active.as_ref().filter(|w| self.is_game(w)).cloned();
+        if self.game.is_some() && game.is_none() {
+            self.leave_game();
+        }
+        if !self.same_process(active.as_ref(), prev.as_ref()) {
+            if let Some(w) = &active {
+                self.resume_window(w);
+            }
+            if let Some(w) = &prev {
+                self.suspend_window(w);
+            }
+        }
+        if let Some(g) = &game {
+            self.enter_game(g);
+        }
+    }
+
+    // ---- game mode: freeze everything else while a game is focused ----
+
+    pub fn is_game(&self, w: &Window) -> bool {
+        self.game_pin == Some(w.id)
+            || (self.game_suppressed != Some(w.id)
+                && self.rule_of(w).is_some_and(|r| self.rules.0[r].game_mode))
+    }
+
+    /// Bring game mode in line with the focused window, after a change other
+    /// than focus (window properties, toggle, window closed).
+    fn update_game(&mut self) {
+        let desired = self
+            .registry
+            .main_window(self.registry.active_id())
+            .filter(|w| self.is_game(w))
+            .cloned();
+        match (self.game, desired) {
+            (Some((g, _)), Some(w)) if g == w.id => {}
+            (Some(_), None) => self.leave_game(),
+            (_, Some(w)) => self.enter_game(&w),
+            (None, None) => {}
+        }
+    }
+
+    /// Manual toggle (SIGUSR1 / --toggle-game-mode) for the focused window.
+    fn toggle_game(&mut self) {
+        if let Some((g, _)) = self.game {
+            if self.game_pin == Some(g) {
+                self.game_pin = None;
+            } else {
+                self.game_suppressed = Some(g);
+            }
+            log::info!("Game mode toggled off");
+        } else {
+            let Some(w) = self
+                .registry
+                .main_window(self.registry.active_id())
+                .cloned()
+            else {
+                log::info!("Game mode: no focused window to make a game");
+                return;
+            };
+            if self.game_suppressed == Some(w.id) {
+                self.game_suppressed = None;
+            } else {
+                self.game_pin = Some(w.id);
+            }
+        }
+        self.update_game();
+    }
+
+    /// `g` is the focused game: freeze every other managed app now, without
+    /// periodic wake-ups, whatever the power source.
+    fn enter_game(&mut self, g: &Window) {
+        let switched = self.game.map(|(id, _)| id) != Some(g.id);
+        self.game = Some((g.id, g.pid));
+        if !switched {
             return;
         }
-        if let Some(w) = &active {
-            self.resume_window(w);
+        let now = Instant::now();
+
+        // Never downclock the game itself
+        self.downclocked.retain(|d| {
+            if g.pid == 0 || d.pid != g.pid {
+                return true;
+            }
+            if d.sleep_until.is_some() {
+                d.proc.signal(libc::SIGCONT);
+            }
+            false
+        });
+
+        let windows: Vec<Window> = self
+            .registry
+            .iter()
+            .filter(|w| self.registry.main_window(w.id).map(|m| m.id) == Some(w.id))
+            .cloned()
+            .collect();
+        for w in &windows {
+            if w.id == g.id || (w.pid != 0 && w.pid == g.pid) || self.same_process(Some(w), Some(g))
+            {
+                continue;
+            }
+            let Some(rule) = self.rule_of(w) else {
+                continue;
+            };
+            if self.rules.0[rule].send_signals && w.pid <= 0 {
+                continue;
+            }
+            if self.find_entry(w, rule, true).is_none() && self.find_entry(w, rule, false).is_none()
+            {
+                log::debug!(
+                    "Game mode: suspending {:#x} ({}): {}",
+                    w.id,
+                    w.pid,
+                    w.title.as_deref().unwrap_or("")
+                );
+                self.enqueue(w, rule, now);
+            }
         }
-        if let Some(w) = &prev {
-            self.suspend_window(w);
+
+        // Hold everything (including apps whose window is gone, e.g. in the
+        // tray): due now, no periodic wake-ups.
+        let mut held = 0;
+        for e in self.entries.values_mut() {
+            let signals = self.rules.0[e.rule].send_signals;
+            if e.wid == g.id || (signals && g.pid != 0 && e.pid == g.pid) {
+                continue;
+            }
+            e.phase = match e.phase {
+                Phase::Queued(_) => Phase::Queued(now),
+                Phase::Suspended(_) => Phase::Suspended(None),
+            };
+            e.game_held = true;
+            held += 1;
+        }
+
+        let rule = self.rule_of(g);
+        log::info!(
+            "Game mode on{}: {} — freezing {held} app(s)",
+            rule.map_or(String::new(), |r| format!(" [{}]", self.rules.0[r].name)),
+            g.title.as_deref().unwrap_or("")
+        );
+        let wanted = rule.and_then(|r| self.rules.0[r].game_power_profile.clone());
+        self.apply_profile(wanted);
+    }
+
+    /// The game lost focus or closed: give held apps their normal treatment
+    /// back (resumed, unless their rule would keep them suspended).
+    fn leave_game(&mut self) {
+        if self.game.take().is_none() {
+            return;
+        }
+        let now = Instant::now();
+        let held: Vec<u64> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.game_held)
+            .map(|(&k, _)| k)
+            .collect();
+        let mut resumed = 0;
+        for k in held {
+            let e = &self.entries[&k];
+            let r = &self.rules.0[e.rule];
+            if self.on_battery || !r.only_on_battery {
+                let (delay, every) = (r.delay, r.resume_every);
+                let e = self.entries.get_mut(&k).unwrap();
+                e.game_held = false;
+                e.phase = match e.phase {
+                    Phase::Queued(_) => Phase::Queued(now + Duration::from_secs(delay as u64)),
+                    Phase::Suspended(_) => Phase::Suspended(
+                        (every > 0).then(|| now + Duration::from_secs(every as u64)),
+                    ),
+                };
+            } else if matches!(e.phase, Phase::Queued(_)) {
+                self.entries.remove(&k);
+            } else {
+                self.continue_entry(k);
+                resumed += 1;
+            }
+        }
+        log::info!("Game mode off: resumed {resumed} app(s)");
+        self.restore_profile();
+    }
+
+    fn apply_profile(&mut self, wanted: Option<String>) {
+        if wanted == self.profile_applied {
+            return;
+        }
+        let Some(name) = wanted else {
+            self.restore_profile();
+            return;
+        };
+        if proc::DRY_RUN.load(std::sync::atomic::Ordering::Relaxed) {
+            log::info!("Would switch power profile to '{name}'");
+        } else if let Some(prev) = profile::set(&name) {
+            // Keep the profile from before the first game
+            self.profile_prev.get_or_insert(prev);
+        }
+        self.profile_applied = Some(name);
+    }
+
+    fn restore_profile(&mut self) {
+        if self.profile_applied.take().is_none() {
+            return;
+        }
+        if let Some(prev) = self.profile_prev.take() {
+            if proc::DRY_RUN.load(std::sync::atomic::Ordering::Relaxed) {
+                log::info!("Would switch power profile back to '{prev}'");
+            } else {
+                profile::restore(&prev);
+            }
         }
     }
 
@@ -192,7 +431,7 @@ impl Daemon {
         }
     }
 
-    fn enqueue(&mut self, w: &Window, rule: usize, delay: u16) {
+    fn enqueue(&mut self, w: &Window, rule: usize, at: Instant) {
         let entry = Entry {
             rule,
             wm_name: w.title.clone().unwrap_or_default(),
@@ -200,7 +439,8 @@ impl Daemon {
             wid: w.id,
             pid: w.pid,
             proc: Proc::new(w.pid),
-            phase: Phase::Queued(Instant::now() + Duration::from_secs(delay as u64)),
+            phase: Phase::Queued(at),
+            game_held: false,
         };
         self.next_entry += 1;
         self.entries.insert(self.next_entry, entry);
@@ -230,8 +470,8 @@ impl Daemon {
             w.pid,
             w.title.as_deref().unwrap_or("")
         );
-        let delay = r.delay;
-        self.enqueue(w, rule, delay);
+        let at = Instant::now() + Duration::from_secs(r.delay as u64);
+        self.enqueue(w, rule, at);
     }
 
     fn script_env<'a>(&'a self, e: &'a Entry) -> ScriptEnv<'a> {
@@ -270,9 +510,13 @@ impl Daemon {
             }
             proc::signal_subtree(e.pid, libc::SIGSTOP, r.subtree_regex.as_ref());
         }
-        let wake = (r.resume_every > 0)
+        // No periodic wake-ups while a game is focused
+        let in_game = self.game.is_some();
+        let wake = (r.resume_every > 0 && !in_game)
             .then(|| Instant::now() + Duration::from_secs(r.resume_every as u64));
-        self.entries.get_mut(&k).unwrap().phase = Phase::Suspended(wake);
+        let e = self.entries.get_mut(&k).unwrap();
+        e.phase = Phase::Suspended(wake);
+        e.game_held |= in_game;
     }
 
     /// Run exec_resume and SIGCONT (subtree first, cf. Firefox); drops the entry.
@@ -317,6 +561,7 @@ impl Daemon {
                 pid: e.pid,
                 proc: e.proc.clone(),
                 phase: Phase::Queued(Instant::now() + Duration::from_secs(r.resume_for as u64)),
+                game_held: false,
             };
             self.next_entry += 1;
             self.entries.insert(self.next_entry, copy);
@@ -354,10 +599,10 @@ impl Daemon {
                 if self.find_entry(w, rule, true).is_none()
                     && self.find_entry(w, rule, false).is_none()
                 {
-                    let delay = r.resume_for;
-                    self.enqueue(w, rule, delay);
+                    let at = Instant::now() + Duration::from_secs(r.resume_for as u64);
+                    self.enqueue(w, rule, at);
                 }
-            } else if !on_battery && r.only_on_battery {
+            } else if !on_battery && r.only_on_battery && self.game.is_none() {
                 // On AC, don't auto-resume windows that want to be suspended
                 // also when on AC, e.g. VirtualBox
                 self.resume_window(w);
@@ -388,6 +633,7 @@ impl Daemon {
             };
             if self.rules.0[rule].downclock_on_battery == 0
                 || self.downclocked.iter().any(|d| d.pid == w.pid)
+                || self.game.is_some_and(|(_, pid)| pid == w.pid)
             {
                 continue;
             }
@@ -509,6 +755,8 @@ impl Daemon {
         }
         self.entries.clear();
         self.stop_downclocking();
+        self.game = None;
+        self.restore_profile();
     }
 
     #[cfg(test)]
@@ -709,6 +957,182 @@ mod tests {
         let log = std::fs::read_to_string(state::dir().join("log")).unwrap();
         assert_eq!(log, "s\nr\n");
         reap(a);
+    }
+
+    fn add(d: &mut Daemon, id: WindowId, pid: i32, app: &str) {
+        d.handle(Event::Upsert(Window::wayland(
+            id,
+            pid,
+            Some(app),
+            Some(app),
+        )));
+    }
+
+    /// Never in state `T` for `ms` milliseconds (no periodic wake-up check
+    /// is possible the other way round).
+    fn stays(d: &mut Daemon, pid: i32, want: char, ms: u64) -> bool {
+        let end = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < end {
+            d.tick();
+            if st(pid) != Some(want) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
+    const GAME_CONF: &str = "[Default]\nsuspend_delay = 5\nresume_every = 1\nresume_for = 1\n\
+         [Browser]\nmatch_app_id_contains = browser\n\
+         [Keep]\nmatch_app_id_contains = keep\nonly_on_battery = false\n\
+         [Game]\nmatch_app_id_contains = game\ngame_mode = true\n";
+
+    #[test]
+    fn game_mode_freezes_others_and_releases_them() {
+        let _g = state::tests::isolate();
+        let mut d = daemon(GAME_CONF);
+        let (b, k, g, t) = (
+            spawn("exec sleep 60"),
+            spawn("exec sleep 60"),
+            spawn("exec sleep 60"),
+            spawn("exec sleep 60"),
+        );
+        let (pb, pk, pg, pt) = (b.id() as i32, k.id() as i32, g.id() as i32, t.id() as i32);
+        std::thread::sleep(Duration::from_millis(50));
+        add(&mut d, 1, pb, "browser");
+        add(&mut d, 2, pk, "keep");
+        add(&mut d, 3, pg, "game");
+        add(&mut d, 4, pt, "terminal");
+        d.handle(Event::Active(1));
+        d.handle(Event::Active(3));
+        assert!(d.game_mode());
+        // Frozen at once (suspend_delay ignored), on AC despite only_on_battery
+        d.tick();
+        assert_eq!(proc::tests::wait_state(pb, 'T', 500), Some('T'));
+        assert_eq!(proc::tests::wait_state(pk, 'T', 500), Some('T'));
+        assert_eq!(st(pg), Some('S'));
+        assert_eq!(d.counts(), (0, 2));
+        // ... and not woken every resume_every = 1 s
+        assert!(stays(&mut d, pb, 'T', 1600));
+        assert_eq!(st(pk), Some('T'));
+
+        // Leaving the game: Browser (only_on_battery, on AC) resumes; Keep
+        // stays suspended, with its periodic wake-ups back
+        d.handle(Event::Active(4));
+        assert!(!d.game_mode());
+        assert_eq!(proc::tests::wait_state(pb, 'S', 500), Some('S'));
+        assert_eq!(st(pk), Some('T'));
+        assert_eq!(st(pg), Some('S')); // The game's own rule: only on battery
+        assert_eq!(d.counts(), (0, 1));
+        let mut woke = false;
+        for _ in 0..30 {
+            run_for(&mut d, 100);
+            if st(pk) == Some('S') {
+                woke = true;
+                break;
+            }
+        }
+        assert!(woke);
+
+        d.shutdown();
+        for c in [b, k, g, t] {
+            reap(c);
+        }
+    }
+
+    #[test]
+    fn game_to_game_and_closing_the_game() {
+        let _g = state::tests::isolate();
+        let mut d = daemon(GAME_CONF);
+        let (b, g1, g2) = (
+            spawn("exec sleep 60"),
+            spawn("exec sleep 60"),
+            spawn("exec sleep 60"),
+        );
+        let (pb, p1, p2) = (b.id() as i32, g1.id() as i32, g2.id() as i32);
+        std::thread::sleep(Duration::from_millis(50));
+        add(&mut d, 1, pb, "browser");
+        add(&mut d, 2, p1, "game-one");
+        add(&mut d, 3, p2, "game-two");
+        d.handle(Event::Active(2));
+        d.tick();
+        assert_eq!(proc::tests::wait_state(pb, 'T', 500), Some('T'));
+        assert_eq!(proc::tests::wait_state(p2, 'T', 500), Some('T'));
+
+        // Switching games: the new one runs, the old one is frozen, the
+        // browser is never resumed in between
+        d.handle(Event::Active(3));
+        assert!(d.game_mode());
+        assert_eq!(proc::tests::wait_state(p2, 'S', 500), Some('S'));
+        assert_eq!(st(pb), Some('T'));
+        d.tick();
+        assert_eq!(proc::tests::wait_state(p1, 'T', 500), Some('T'));
+        assert_eq!(d.counts(), (0, 2));
+
+        // The game closes: game mode ends, everything (on AC) resumes
+        d.handle(Event::Remove(3));
+        assert!(!d.game_mode());
+        assert_eq!(proc::tests::wait_state(pb, 'S', 500), Some('S'));
+        assert_eq!(proc::tests::wait_state(p1, 'S', 500), Some('S'));
+        assert_eq!(d.counts(), (0, 0));
+
+        d.shutdown();
+        for c in [b, g1, g2] {
+            reap(c);
+        }
+    }
+
+    #[test]
+    fn game_mode_toggle() {
+        let _g = state::tests::isolate();
+        let mut d = daemon(GAME_CONF);
+        let (b, a, g) = (
+            spawn("exec sleep 60"),
+            spawn("exec sleep 60"),
+            spawn("exec sleep 60"),
+        );
+        let (pb, pa, pg) = (b.id() as i32, a.id() as i32, g.id() as i32);
+        std::thread::sleep(Duration::from_millis(50));
+        add(&mut d, 1, pb, "browser");
+        add(&mut d, 2, pa, "emulator");
+        add(&mut d, 3, pg, "game");
+
+        // Nothing focused: nothing to toggle
+        d.handle(Event::GameToggle);
+        assert!(!d.game_mode());
+
+        // Any app can be made a game
+        d.handle(Event::Active(2));
+        d.handle(Event::GameToggle);
+        assert!(d.game_mode());
+        d.tick();
+        assert_eq!(proc::tests::wait_state(pb, 'T', 500), Some('T'));
+        assert_eq!(st(pa), Some('S'));
+        // It stays one across focus changes until toggled off
+        d.handle(Event::Active(1));
+        assert!(!d.game_mode());
+        d.handle(Event::Active(2));
+        assert!(d.game_mode());
+        d.handle(Event::GameToggle);
+        assert!(!d.game_mode());
+        assert_eq!(proc::tests::wait_state(pb, 'S', 500), Some('S'));
+
+        // A game by rule can be toggled off and on again
+        d.handle(Event::Active(3));
+        assert!(d.game_mode());
+        d.handle(Event::GameToggle);
+        assert!(!d.game_mode());
+        d.handle(Event::Active(1));
+        d.handle(Event::Active(3));
+        assert!(!d.game_mode());
+        d.handle(Event::GameToggle);
+        assert!(d.game_mode());
+
+        d.shutdown();
+        assert!(!d.game_mode());
+        for c in [b, a, g] {
+            reap(c);
+        }
     }
 
     #[test]

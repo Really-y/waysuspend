@@ -12,6 +12,7 @@ app continues exactly where it left off.**
 - Works on **sway, KDE Plasma (KWin), Hyprland, niri, labwc, river, wayfire** and any **X11** window manager
 - Frees CPU for the app you're using: **2.3× more work** for the focused app with busy apps in the background
 - Cuts a busy unfocused app's CPU use by **~90 %**; the daemon itself uses **4 MB RAM** and **0 wake-ups** when idle
+- **Game mode**: while a game is focused, background apps are frozen at once and the power profile is set to `performance`, so the game gets the whole GPU and CPU
 - Never leaves an app frozen: crash-safe, PID-reuse-safe, never stops your compositor
 - A single Rust binary, no GTK or Python; reads existing xsuspender config files unchanged
 
@@ -19,7 +20,8 @@ app continues exactly where it left off.**
 
 [How it works](#how-it-works) · [Supported desktops](#supported-desktops) ·
 [Install](#install) · [Quick start](#quick-start) · [Configuration](#configuration) ·
-[Autostart](#autostart) · [Comparison](#comparison-with-similar-tools) ·
+[Game mode](#game-mode) · [Autostart](#autostart) ·
+[Comparison](#comparison-with-similar-tools) ·
 [Benchmarks](#benchmarks) · [FAQ](#faq)
 
 ## How it works
@@ -117,8 +119,60 @@ resume_for = 2
 Other keys: `match_wm_name_contains` (window title), `match_wm_class_contains`,
 `match_wm_class_group_contains`, `exec_suspend` / `exec_resume` (shell
 scripts, e.g. to pause a VirtualBox VM), `send_signals`,
-`downclock_on_battery`. See `man waysuspend` and the commented
+`downclock_on_battery`, and `game_mode` / `game_power_profile` (see
+[Game mode](#game-mode)). See `man waysuspend` and the commented
 [example configuration](data/waysuspend.conf).
+
+## Game mode
+
+Mark your games with `game_mode = true`. While a game window is focused,
+waysuspend freezes every other app that matches a rule **immediately**
+(no `suspend_delay`), **also on AC power** (`only_on_battery` is ignored)
+and **without** `resume_every` wake-ups. A frozen browser tab playing
+video or an idle Electron app submits no GPU work and uses no CPU, so the
+game gets all of it: fewer frame drops and less stutter.
+
+```ini
+[Steam games]
+# Steam games have WM_CLASS steam_app_<id> (X11/XWayland)
+match_app_id_contains = steam_app_
+game_mode = true
+# Optional: switch power-profiles-daemon while the game is focused
+game_power_profile = performance
+```
+
+When you leave the game (focus another window or close it), the apps it
+froze are resumed — or, if their own rule would keep them suspended
+anyway (e.g. on battery), their normal timers start again. Alt-tabbing
+between two games thaws nothing. `game_power_profile` switches the power
+profile (as `powerprofilesctl set performance` would) and restores the
+previous one when game mode ends.
+
+Other ways to match games: `match_app_id_contains = gamescope` for
+games run through gamescope; Wine, Proton and Lutris games often have a
+WM_CLASS ending in `.exe` (careful: that matches every Windows program).
+`waysuspend --list-windows` shows game rules as `Name (game)` and the
+GPU% of every window, so you can see what's eating your GPU.
+
+For a game no rule matches, toggle game mode for the focused window by
+hand — `waysuspend --toggle-game-mode` (same as
+`pkill -USR1 -x waysuspend`) — and bind it to a key:
+
+```bash
+# sway (~/.config/sway/config)
+bindsym $mod+g exec waysuspend --toggle-game-mode
+# Hyprland (hyprland.conf)
+bind = SUPER, G, exec, waysuspend --toggle-game-mode
+# niri (config.kdl, inside binds { })
+Mod+G { spawn "waysuspend" "--toggle-game-mode"; }
+```
+
+On KDE Plasma, add it under System Settings → Keyboard → Shortcuts →
+Add New → Command or Script.
+
+Only apps with a rule are frozen. To freeze e.g. a chat client while you
+play, give it a rule; don't give one to voice chat or music you want to
+keep running during the game.
 
 ## Autostart
 
@@ -156,6 +210,7 @@ instance runs per session.
 | Battery-aware | ✅ UPower / sysfs | ✅ sysfs | ❌ | ❌ |
 | Resumes apps if it crashes | ✅ | ❌ | — | — |
 | Shows CPU% / GPU% per window | ✅ | ❌ | ❌ | ❌ |
+| Game mode | ✅ freezes background apps while a game is focused | ❌ | ❌ (freezes the game itself) | ❌ |
 
 ## Benchmarks
 
@@ -205,6 +260,15 @@ waysuspend also resumes everything if the compositor or X server exits.
 Yes. A stopped process can't submit GPU work, so a frozen video or WebGL
 page stops using the GPU. `waysuspend --list-windows` shows each window's
 GPU% (amdgpu, i915, xe, … via DRM fdinfo).
+
+**How do I get more FPS / free the GPU while gaming on Linux?**
+Use [game mode](#game-mode): add `game_mode = true` to a rule for your
+games (e.g. `match_app_id_contains = steam_app_`) and rules for the apps
+that load your GPU in the background (browser, Discord, Slack, IDE).
+While the game is focused they are frozen and use no GPU or CPU at all;
+`game_power_profile = performance` also raises the power profile. If
+waysuspend is killed during game mode, frozen apps are still resumed by
+the next run, but the power profile stays changed until you set it back.
 
 **Which apps should I not suspend?**
 Music players, downloads, file sync, anything that must keep running in

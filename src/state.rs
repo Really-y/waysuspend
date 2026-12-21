@@ -82,9 +82,23 @@ pub fn lock() -> bool {
         if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return false;
         }
+        // Our PID, for --toggle-game-mode
+        let _ = f.set_len(0);
+        let _ = (&f).write_all(format!("{}\n", std::process::id()).as_bytes());
         st.lock = Some(f);
         true
     })
+}
+
+/// PID of the running instance (holder of the lock), if any.
+pub fn running_pid() -> Option<i32> {
+    let f = File::open(dir().join("lock")).ok()?;
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+        return None; // Nobody holds the lock
+    }
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut &f, &mut text).ok()?;
+    text.trim().parse().ok().filter(|&pid: &i32| pid > 0)
 }
 
 pub fn remember(pid: i32, starttime: u64) {
@@ -268,8 +282,11 @@ pub mod tests {
             unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
             0
         );
+        // The holder's PID is readable while the lock is held
+        assert_eq!(running_pid(), Some(std::process::id() as i32));
         // ... and a lock-less instance that stopped nothing doesn't rewrite the state
         *STATE.lock().unwrap() = None;
+        assert_eq!(running_pid(), None);
         flush();
         assert!(path.exists());
     }

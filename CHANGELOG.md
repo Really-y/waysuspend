@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.1.0 — game mode
+
+* Game mode: rules with `game_mode = true` mark games. While one is
+  focused, every other app matching a rule is frozen at once — also on AC
+  power and without `resume_every` wake-ups — so background browsers,
+  video and Electron apps stop taking GPU and CPU time from the game.
+  Leaving the game resumes them (or hands them back to their normal rule);
+  switching between games thaws nothing.
+* `game_power_profile = performance` switches power-profiles-daemon to the
+  given profile while the game is focused and restores the previous one
+  afterwards.
+* `waysuspend --toggle-game-mode` (or `SIGUSR1`) turns game mode on or off
+  for the focused window, for games without a rule; bind it to a hotkey.
+* `--list-windows` shows game rules as `Name (game)`.
+* Example configuration: a `[Steam games]` preset (`steam_app_`).
+
 ## 1.0.0 — first release
 
 waysuspend freezes unfocused applications on Wayland and X11 to save

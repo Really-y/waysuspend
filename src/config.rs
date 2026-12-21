@@ -23,6 +23,8 @@ const VALID_KEYS: &[&str] = &[
     "match_app_id_contains",
     "exec_suspend",
     "exec_resume",
+    "game_mode",
+    "game_power_profile",
 ];
 
 /// A matching rule (one config section).
@@ -51,6 +53,12 @@ pub struct Rule {
     pub auto_on_battery: bool,
 
     pub downclock_on_battery: u8,
+
+    /// Matching windows are games: while one is focused, all other managed
+    /// apps are frozen immediately and without periodic wake-ups.
+    pub game_mode: bool,
+    /// Power profile (power-profiles-daemon) to use while this game is focused.
+    pub game_power_profile: Option<String>,
 }
 
 impl Default for Rule {
@@ -72,6 +80,8 @@ impl Default for Rule {
             only_on_battery: true,
             auto_on_battery: true,
             downclock_on_battery: 0,
+            game_mode: false,
+            game_power_profile: None,
         }
     }
 }
@@ -237,6 +247,11 @@ fn read_section(section: &str, entries: &[(String, String)], rule: &mut Rule) ->
                 Some(n) => rule.downclock_on_battery = n.clamp(0, 9) as u8,
                 None => errors.push(bad(key, v)),
             },
+            "game_mode" => match parse_bool(v) {
+                Some(b) => rule.game_mode = b,
+                None => errors.push(bad(key, v)),
+            },
+            "game_power_profile" => rule.game_power_profile = non_empty(v),
             "match_wm_class_contains" => rule.needle_wm_class = non_empty(v),
             "match_wm_class_group_contains" => rule.needle_wm_class_group = non_empty(v),
             "match_wm_name_contains" => rule.needle_wm_name = non_empty(v),
@@ -258,7 +273,7 @@ fn read_section(section: &str, entries: &[(String, String)], rule: &mut Rule) ->
             _ => errors.push(format!("Invalid key in section '{section}': {key}")),
         }
     }
-    debug_assert!(VALID_KEYS.len() == 14);
+    debug_assert!(VALID_KEYS.len() == 16);
 
     if section != DEFAULT_SECTION && !rule.has_needle() {
         errors.push(format!("Invalid rule '{section}' matches all windows"));
@@ -328,7 +343,8 @@ pub fn load(path: &Path) -> Result<Rules, Vec<String>> {
         log::debug!(
             "[{}] app_id={:?} wm_class={:?} wm_class_group={:?} wm_name={:?} delay={} \
              resume_every={} resume_for={} only_on_battery={} auto_on_battery={} \
-             send_signals={} subtree={:?} downclock={} exec_suspend={:?} exec_resume={:?}",
+             send_signals={} subtree={:?} downclock={} exec_suspend={:?} exec_resume={:?} \
+             game_mode={} game_power_profile={:?}",
             r.name,
             r.needle_app_id,
             r.needle_wm_class,
@@ -343,7 +359,9 @@ pub fn load(path: &Path) -> Result<Rules, Vec<String>> {
             r.subtree_pattern,
             r.downclock_on_battery,
             r.exec_suspend,
-            r.exec_resume
+            r.exec_resume,
+            r.game_mode,
+            r.game_power_profile
         );
     }
     if errors.is_empty() {
@@ -459,6 +477,28 @@ mod tests {
             (1, 0, 65535, 9)
         );
         assert!(!r.send_signals && r.only_on_battery);
+    }
+
+    #[test]
+    fn game_keys() {
+        let (rules, errs) = parse_str(
+            "[Default]\ngame_power_profile = performance\n\
+             [Steam]\nmatch_app_id_contains = steam_app_\ngame_mode = true\n\
+             [Quiet]\nmatch_app_id_contains = quiet\ngame_mode = 1\ngame_power_profile =\n\
+             [Browser]\nmatch_app_id_contains = firefox\n",
+        );
+        assert!(errs.is_empty(), "{errs:?}");
+        let r = &rules.0;
+        assert!(r[0].game_mode && r[1].game_mode && !r[2].game_mode);
+        assert_eq!(r[0].game_power_profile.as_deref(), Some("performance"));
+        assert_eq!(r[1].game_power_profile, None);
+        assert_eq!(r[2].game_power_profile.as_deref(), Some("performance"));
+        assert!(!Rule::default().game_mode);
+        assert!(
+            !parse_str("[A]\nmatch_app_id_contains = a\ngame_mode = yes\n")
+                .1
+                .is_empty()
+        );
     }
 
     #[test]

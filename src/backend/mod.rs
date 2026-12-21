@@ -31,6 +31,8 @@ pub enum Event {
     Power(bool),
     /// Termination signal received.
     Signal(i32),
+    /// Toggle game mode for the focused window (SIGUSR1).
+    GameToggle,
 }
 
 pub type Tx = Sender<Event>;

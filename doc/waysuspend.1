@@ -49,7 +49,7 @@
 ..
 .
 .
-.TH WAYSUSPEND 1 2026-11-13 "waysuspend 1.0.0"
+.TH WAYSUSPEND 1 2026-12-21 "waysuspend 1.1.0"
 .SH NAME
 waysuspend \- auto-suspend inactive Wayland and X11 applications
 .SH SYNOPSIS
@@ -147,6 +147,14 @@ instance left stopped, then exit.
 Keep retrying to connect to the compositor for this many seconds
 (default 15), for when Waysuspend starts before the session is ready.
 .TP
+.B \-\-toggle\-game\-mode
+Ask the running instance to turn game mode on for the focused window,
+or off again, then exit. Equivalent to sending the daemon
+.B SIGUSR1\fR.
+Bind it to a hotkey; see
+.B GAME MODE
+below.
+.TP
 .BR \-v ", " \-\-verbose
 Print debug messages.
 .TP
@@ -166,6 +174,14 @@ Configuration error, no usable backend, or another instance is running.
 .B 3
 The connection to the compositor / X server was lost (e.g. at logout);
 all processes resumed.
+.SH SIGNALS
+.TP
+.BR SIGTERM ", " SIGINT ", " SIGHUP
+Resume all stopped processes, restore the power profile and exit.
+.TP
+.B SIGUSR1
+Toggle game mode for the focused window (as
+.BR \-\-toggle\-game\-mode ).
 .SH ENVIRONMENT
 .TP
 .B G_MESSAGES_DEBUG
@@ -380,6 +396,92 @@ disables downclocking.
 .IP
 This is a separate, stand-alone mechanism that limits CPU consumption of,
 also and in particular, focused windows.
+.TP
+.BR game_mode \ =\ false
+If true, windows matching the rule are games: while one of them is
+focused, Waysuspend is in game mode (see
+.B GAME MODE
+below).
+When a game window loses focus, the rule's other keys apply to it as
+usual.
+.TP
+.B game_power_profile
+If set (e.g. \fIperformance\fR), switch the system power profile of
+.BR power-profiles-daemon (8)
+to this profile while a game matching the rule is focused, and restore
+the previous profile when game mode ends.
+Valid names are those listed by
+.IR "powerprofilesctl list" :
+usually \fIperformance\fR, \fIbalanced\fR and \fIpower-saver\fR.
+Ignored if the daemon isn't running.
+.SH GAME MODE
+While a game window is focused, Waysuspend freezes every other
+application matching any rule
+.I immediately
+(without
+.BR suspend_delay ),
+also on AC power (ignoring
+.BR only_on_battery ),
+and without the periodic
+.B resume_every
+wake-ups.
+Frozen applications submit no GPU work and use no CPU, so a background
+browser playing video or an idle Electron app no longer takes GPU time
+and CPU from the game, which reduces frame drops and stutter.
+.PP
+When the game loses focus or closes, game mode ends: the applications
+it froze are resumed, unless their own rule would keep them suspended
+anyway (e.g. on battery power), in which case their usual
+.B resume_every
+timers start again.
+Switching between two game windows doesn't resume anything.
+.PP
+Only applications matching some rule are frozen; to freeze e.g. a chat
+client while gaming, give it a rule.
+Use
+.B \-\-list\-windows
+to see which applications use the GPU; game rules are listed as
+\fIName (game)\fR.
+.PP
+Steam games running under X11 or XWayland have a WM_CLASS of
+\fIsteam_app_\fR<\fIid\fR>, so a rule like the following covers all of
+them:
+.PP
+.in +4
+.EX
+[Steam games]
+match_app_id_contains = steam_app_
+game_mode = true
+game_power_profile = performance
+.EE
+.in
+.PP
+Games run through
+.BR gamescope (1)
+can be matched with \fIgamescope\fR; Wine, Proton and Lutris games
+often have a WM_CLASS ending in \fI.exe\fR (match that with care: it
+matches every Windows program).
+.PP
+For games no rule matches, game mode can be turned on by hand:
+.B \%waysuspend \-\-toggle\-game\-mode
+(or
+.BR "pkill \-USR1 \-x waysuspend" )
+marks the focused window as a game until the same command is run again.
+For example, bound to Super+G:
+.PP
+.in +4
+.EX
+# sway
+bindsym $mod+g exec waysuspend \-\-toggle\-game\-mode
+# Hyprland
+bind = SUPER, G, exec, waysuspend \-\-toggle\-game\-mode
+# niri (binds { ... })
+Mod+G { spawn "waysuspend" "\-\-toggle\-game\-mode"; }
+.EE
+.in
+.PP
+On KDE Plasma, add a custom shortcut running the command in
+System Settings \(-> Keyboard \(-> Shortcuts.
 .SH BUGS
 The following limitations and quirks are known:
 .IP \[bu] 2
@@ -411,6 +513,16 @@ Processes that take a long time to shut down after their window already
 disappears may be stopped in the middle of their termination routines.
 Avoid with a reasonably generous
 .B suspend_delay\fR.
+.IP \[bu] 2
+Game mode freezes everything with a rule, including voice chat.
+Don't give rules to applications that must keep running while you
+play, such as voice chat or music players.
+.IP \[bu] 2
+If Waysuspend is killed during game mode, the stopped processes are
+still resumed by the next instance, but the power profile set by
+.B game_power_profile
+stays changed until set back (e.g.
+.IR "powerprofilesctl set balanced" ).
 .IP \[bu] 2
 Waysuspend won't work in remote X sessions.
 .IP \[bu] 2
@@ -474,6 +586,7 @@ G_MESSAGES_DEBUG=waysuspend waysuspend
 .in
 .SH SEE ALSO
 .BR kill (1),
+.BR powerprofilesctl (1),
 .BR xprop (1),
 .BR regex (7),
 .BR signal (7)
