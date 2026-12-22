@@ -20,6 +20,7 @@ Compositors that are not installed are skipped. Requires Linux.
 import argparse
 import json
 import os
+import select
 import shutil
 import signal
 import socket
@@ -72,6 +73,17 @@ def wait_for(pred, timeout=5.0, interval=0.05):
             return value
         time.sleep(interval)
     return pred()
+
+
+def read_until(fd, text, timeout=10):
+    """Read from a terminal, which may deliver output in arbitrary pieces."""
+    out, deadline = b"", time.time() + timeout
+    while text not in out:
+        left = deadline - time.time()
+        if left <= 0 or not select.select([fd], [], [], left)[0]:
+            raise AssertionError(f"{text!r} not found in {out!r}")
+        out += os.read(fd, 4096)
+    return out
 
 
 def read_counter(path):
@@ -644,13 +656,14 @@ class TestMisc(unittest.TestCase):
             master, slave = os.openpty()
             try:
                 d = Daemon(comp.env, tmp, "niri")
-                p = comp.spawn([BIN(), "-c", d.conf, "-b", "niri"], stdin=slave,
+                # Logged once the signal handlers are in place
+                comp.env["WAYSUSPEND_POWER"] = "ac"
+                p = comp.spawn([BIN(), "-v", "-c", d.conf, "-b", "niri"], stdin=slave,
                                start_new_session=True, tty=slave)
                 os.close(slave)
-                self.assertIn(b"Using backend", os.read(master, 4096))
-                time.sleep(0.3)
+                read_until(master, b"Power state pinned")
                 p.send_signal(signal.SIGHUP)        # Terminal is alive: reload
-                self.assertIn(b"reloaded", os.read(master, 4096))
+                read_until(master, b"Configuration reloaded")
                 os.close(master)                    # Terminal closes
                 p.send_signal(signal.SIGHUP)
                 self.assertEqual(p.wait(5), 0)
